@@ -47,6 +47,7 @@ struct RawSettings {
     vertical_position: f32,
     layout: String,
     pause_in_fullscreen: bool,
+    win_key_shows_desktop: bool,
 }
 
 impl Default for RawSettings {
@@ -66,6 +67,7 @@ impl Default for RawSettings {
             vertical_position: 50.0,
             layout: "auto".into(),
             pause_in_fullscreen: true,
+            win_key_shows_desktop: false,
         }
     }
 }
@@ -87,6 +89,7 @@ pub struct Settings {
     pub pos_y: f32,
     pub layout: String,
     pub pause_in_fullscreen: bool,
+    pub win_key_shows_desktop: bool,
 }
 
 impl Default for Settings {
@@ -111,11 +114,12 @@ fn convert(r: RawSettings) -> Settings {
         pos_y: (r.vertical_position / 100.0).clamp(0.0, 1.0),
         layout: r.layout.to_lowercase(),
         pause_in_fullscreen: r.pause_in_fullscreen,
+        win_key_shows_desktop: r.win_key_shows_desktop,
     }
 }
 
 const DEFAULT_SETTINGS: &str = r##"{
-  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US).",
+  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US). winKeyShowsDesktop: true = pressing the Windows key on its own shows the desktop (press again to get your windows back) instead of opening Start; Start still opens with Ctrl+Esc or a click.",
   "keyColor": "#EDEDF2",
   "keywordColor": "#66D999",
   "outlineColor": "#FFFFFF",
@@ -129,7 +133,8 @@ const DEFAULT_SETTINGS: &str = r##"{
   "size": 60,
   "verticalPosition": 50,
   "layout": "auto",
-  "pauseInFullscreen": true
+  "pauseInFullscreen": true,
+  "winKeyShowsDesktop": false
 }
 "##;
 
@@ -222,10 +227,15 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(on: bool) {
+    set_autostart_to(if on { Some(exe_path()) } else { None }.as_deref());
+}
+
+/// Starts `exe` with Windows, or nothing if None.
+pub fn set_autostart_to(exe: Option<&str>) {
     use windows::Win32::System::Registry::*;
     unsafe {
-        if on {
-            let v: Vec<u16> = format!("\"{}\"", exe_path()).encode_utf16().chain(Some(0)).collect();
+        if let Some(exe) = exe {
+            let v: Vec<u16> = format!("\"{}\"", exe).encode_utf16().chain(Some(0)).collect();
             let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ.0,
                                     Some(v.as_ptr() as *const _), (v.len() * 2) as u32);
         } else {

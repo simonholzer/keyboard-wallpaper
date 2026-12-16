@@ -28,12 +28,52 @@ pub fn key_code(vk: u32, sc: u32, extended: bool) -> u32 {
 }
 
 /// True when the desktop (not an app window) has the keyboard focus.
+/// That is the desktop window itself, or - when nothing but the desktop can be
+/// seen - the taskbar, nothing at all, or a hidden/minimized window (which is
+/// where Windows often leaves the focus after the last window closes or is
+/// minimized).
 pub fn on_desktop() -> bool {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() { return false; }
-        matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW")
+        let h = GetForegroundWindow();
+        if !h.0.is_null() && matches!(class_name(h).as_str(), "Progman" | "WorkerW") { return true; }
+        let stray = h.0.is_null()
+            || matches!(class_name(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+            || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || cloaked(h);
+        stray && !app_window_visible()
     }
+}
+
+fn cloaked(h: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut v = 0u32;
+    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4).is_ok() && v != 0 }
+}
+
+/// Is any normal app window shown (not minimized, not on another virtual desktop)?
+fn app_window_visible() -> bool {
+    unsafe extern "system" fn check(h: HWND, found: windows::Win32::Foundation::LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let skip_ex = WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
+            let mut r = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && ex & skip_ex == 0
+                && r.right - r.left > 1 && r.bottom - r.top > 1 && !cloaked(h)
+                && !matches!(class_name(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+            {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != std::process::id() {
+                    *(found.0 as *mut bool) = true;
+                    return windows::core::BOOL(0);
+                }
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    let mut found = false;
+    unsafe { let _ = EnumWindows(Some(check), windows::Win32::Foundation::LPARAM(&mut found as *mut bool as isize)); }
+    found
 }
 
 pub fn class_name(hwnd: HWND) -> String {

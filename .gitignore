@@ -2,3 +2,4 @@
 *.log
 /mac/.build
 /mac/build
+/linux/target

@@ -9,6 +9,7 @@ mod desktop;
 mod focus;
 mod gpu;
 mod input;
+mod install;
 mod layout;
 mod render;
 mod text;
@@ -31,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_LAUNCH: u32 = WM_APP + 2;
+const WM_WINKEY: u32 = WM_APP + 3;
 const TIMER_ANIM: usize = 1;
 const TIMER_HOUSEKEEPING: usize = 2;
 const TIMER_FOCUS: usize = 3;
@@ -40,6 +42,8 @@ const ID_KEYWORDS: usize = 3;
 const ID_FOLDER: usize = 4;
 const ID_AUTOSTART: usize = 5;
 const ID_QUIT: usize = 6;
+const ID_INSTALL: usize = 7;
+const ID_UNINSTALL: usize = 8;
 
 struct App {
     host: HWND,
@@ -69,6 +73,8 @@ struct App {
     watch: Option<focus::Watch>,           // after a keyword: find its window and bring it forward
     flashed: Vec<HWND>,                    // windows that flashed in the taskbar meanwhile
     focus_tries: u32,
+    win_held: bool,                        // a Windows key is down ...
+    win_other: bool,                       // ... and another key was pressed meanwhile
 }
 
 thread_local! {
@@ -92,13 +98,46 @@ fn main() {
         return;
     }
 
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    if flag("--uninstall") {
+        // from Settings > Apps
+        if install::ask("Remove Keyboard Wallpaper from this PC?\n\nYour settings and keywords in %APPDATA%\\Keyboard Wallpaper are kept.", "Uninstall Keyboard Wallpaper") {
+            install::close_running();
+            desktop::restore_wallpaper();
+            install::uninstall();
+        }
+        return;
+    }
+    if flag("--wait") { install::wait_for_mutex_free(15_000); }
+
     // only one copy
-    let _mutex = unsafe { CreateMutexW(None, false, w!("Local\\KeyboardWallpaperApp")) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return; }
+    let mutex = unsafe { CreateMutexW(None, false, install::MUTEX) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // a downloaded (newer?) copy started while the installed one runs: offer to update
+        if !install::running_installed() && install::exe().exists()
+            && (flag("--install") || install::ask(&format!("Keyboard Wallpaper is already running.\n\nReplace the installed version with this one ({})?", env!("CARGO_PKG_VERSION")), "Keyboard Wallpaper")) {
+            if let Ok(m) = mutex { unsafe { let _ = CloseHandle(m); } }
+            install::close_running();
+            match install::install(&icon_pixels(true)) {
+                Ok(()) => install::start_installed(std::env::current_exe().ok().as_deref()),
+                Err(e) => install::tell(&format!("Could not update: {e}")),
+            }
+        }
+        return;
+    }
+    let _mutex = mutex;
+    if flag("--install") && !install::running_installed() {
+        match install::install(&icon_pixels(true)) {
+            Ok(()) => { if let Ok(m) = _mutex { unsafe { let _ = CloseHandle(m); } } install::start_installed(std::env::current_exe().ok().as_deref()); }
+            Err(e) => install::tell(&format!("Could not install: {e}")),
+        }
+        return;
+    }
 
     config::ensure_files();
     config::reset_log();
     config::log(&format!("Keyboard Wallpaper {} started", env!("CARGO_PKG_VERSION")));
+    let installed_from = args.iter().position(|a| a == "--installed-from").and_then(|i| args.get(i + 1)).map(std::path::PathBuf::from);
 
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -124,6 +163,8 @@ fn main() {
             watch: None,
             flashed: Vec::new(),
             focus_tries: 0,
+            win_held: false,
+            win_other: false,
         };
         reload_config(&mut app);
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -131,6 +172,12 @@ fn main() {
         create_wall();
         add_tray(host);
         let _ = RegisterShellHookWindow(host); // new / flashing windows (see focus.rs)
+        if let Some(from) = &installed_from {
+            let removed = install::remove_download(from);
+            notify(host, "Keyboard Wallpaper is installed",
+                   if removed { "It starts with Windows and is in the Start menu. The downloaded file was removed." }
+                   else { "It starts with Windows and is in the Start menu. You can delete the downloaded file." });
+        }
 
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinst), 0);
         match hook {
@@ -239,10 +286,36 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let extended = k.flags.0 & LLKHF_EXTENDED.0 != 0;
+        let hold_back = win_key(k.vkCode, down);
         on_key(k.vkCode, k.scanCode, extended, down);
+        // the only key ever held back: a lone Windows key release, when
+        // winKeyShowsDesktop is on (it is sent again right away, see WM_WINKEY)
+        if hold_back { return LRESULT(1); }
     }
-    // never swallow keys - always pass them on
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Tracks the Windows key; true if this is the release of a Windows key that
+/// was pressed on its own and should show the desktop instead of Start.
+fn win_key(vk: u32, down: bool) -> bool {
+    with_app(|a| {
+        if vk != 0x5B && vk != 0x5C {
+            if down && a.win_held { a.win_other = true; }
+            return false;
+        }
+        if down {
+            if !a.win_held { a.win_held = true; a.win_other = false; }
+            return false;
+        }
+        let alone = a.win_held && !a.win_other;
+        a.win_held = false;
+        let m = input::current_mods();
+        if alone && a.settings.win_key_shows_desktop && !(m.shift || m.ctrl || m.alt) {
+            unsafe { let _ = PostMessageW(Some(a.host), WM_WINKEY, WPARAM(vk as usize), LPARAM(0)); }
+            return true;
+        }
+        false
+    }).unwrap_or(false)
 }
 
 fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
@@ -365,6 +438,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             LRESULT(0)
         }
+        WM_WINKEY => { focus::win_key_to_desktop(wp.0 as u16); LRESULT(0) }
         WM_TRAY => {
             let event = (lp.0 as u32) & 0xFFFF;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU { unsafe { show_menu(hwnd) }; }
@@ -379,6 +453,13 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 ID_FOLDER => open_folder(),
                 ID_AUTOSTART => config::set_autostart(!config::autostart_enabled()),
                 ID_QUIT => unsafe { PostQuitMessage(0) },
+                ID_INSTALL => install_from_tray(),
+                ID_UNINSTALL => {
+                    if install::ask("Remove Keyboard Wallpaper from this PC?\n\nYour settings and keywords in %APPDATA%\\Keyboard Wallpaper are kept.", "Uninstall Keyboard Wallpaper") {
+                        install::uninstall();
+                        unsafe { PostQuitMessage(0) };
+                    }
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -471,6 +552,11 @@ unsafe fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, ID_FOLDER, w!("Open settings folder"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING | check(config::autostart_enabled()), ID_AUTOSTART, w!("Start with Windows"));
+        if install::running_installed() {
+            let _ = AppendMenuW(menu, MF_STRING, ID_UNINSTALL, w!("Uninstall…"));
+        } else {
+            let _ = AppendMenuW(menu, MF_STRING, ID_INSTALL, w!("Install on this PC"));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
         let mut pt = POINT::default();
@@ -514,17 +600,29 @@ unsafe fn add_tray(hwnd: HWND) {
     unsafe { let _ = Shell_NotifyIconW(NIM_ADD, &nid); }
 }
 
-/// A tiny keyboard drawn into a 32x32 icon (no image files needed).
-fn make_icon() -> HICON {
-    let mut px = vec![0u32; 32 * 32];
-    let white = 0xFFEDEDF2u32;
-    let mut set = |x: usize, y: usize| px[y * 32 + x] = white;
-    for x in 2..30 { set(x, 8); set(x, 24); }
-    for y in 8..25 { set(2, y); set(29, y); }
-    for row in [12usize, 16] {
-        for col in 0..6 { let x = 6 + col * 4; set(x, row); set(x + 1, row); set(x, row + 1); set(x + 1, row + 1); }
+/// Copies the app to the Programs folder, starts that copy and quits this one.
+fn install_from_tray() {
+    match install::install(&icon_pixels(true)) {
+        Ok(()) => {
+            install::start_installed(std::env::current_exe().ok().as_deref());
+            unsafe { PostQuitMessage(0) };
+        }
+        Err(e) => install::tell(&format!("Could not install: {e}")),
     }
-    for x in 9..23 { set(x, 20); set(x, 21); }
+}
+
+/// A balloon message from the tray icon.
+fn notify(hwnd: HWND, title: &str, text: &str) {
+    let mut nid = tray_data(hwnd);
+    nid.uFlags = NIF_INFO;
+    for (i, c) in title.encode_utf16().take(63).enumerate() { nid.szInfoTitle[i] = c; }
+    for (i, c) in text.encode_utf16().take(255).enumerate() { nid.szInfo[i] = c; }
+    nid.dwInfoFlags = NIIF_INFO;
+    unsafe { let _ = Shell_NotifyIconW(NIM_MODIFY, &nid); }
+}
+
+fn make_icon() -> HICON {
+    let px = icon_pixels(false);
     unsafe {
         let color = CreateBitmap(32, 32, 1, 32, Some(px.as_ptr() as *const _));
         let mask = CreateBitmap(32, 32, 1, 1, Some(vec![0u8; 32 * 4].as_ptr() as *const _));
@@ -534,6 +632,27 @@ fn make_icon() -> HICON {
         let _ = DeleteObject(mask.into());
         icon
     }
+}
+
+/// A tiny keyboard in 32x32 ARGB pixels (no image files needed). With a dark
+/// tile behind it for the Start menu, where the background may be light.
+fn icon_pixels(tile: bool) -> Vec<u32> {
+    let mut px = vec![0u32; 32 * 32];
+    if tile {
+        for y in 1..31 { for x in 1..31 {
+            let corner = (x == 1 || x == 30) && (y == 1 || y == 30);
+            if !corner { px[y * 32 + x] = 0xFF1C1C21; }
+        } }
+    }
+    let white = 0xFFEDEDF2u32;
+    let mut set = |x: usize, y: usize| px[y * 32 + x] = white;
+    for x in 2..30 { set(x, 8); set(x, 24); }
+    for y in 8..25 { set(2, y); set(29, y); }
+    for row in [12usize, 16] {
+        for col in 0..6 { let x = 6 + col * 4; set(x, row); set(x + 1, row); set(x, row + 1); set(x + 1, row + 1); }
+    }
+    for x in 9..23 { set(x, 20); set(x, 21); }
+    px
 }
 
 fn shutdown() {
