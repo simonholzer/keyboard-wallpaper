@@ -164,7 +164,7 @@ fn register_uninstall() {
     set_str(w!("DisplayIcon"), &icon().display().to_string());
     set_str(w!("InstallLocation"), &dir().display().to_string());
     set_str(w!("UninstallString"), &format!("\"{}\" --uninstall", exe().display()));
-    set_str(w!("URLInfoAbout"), "https://github.com/simonholzer/keyboard-wallpaper");
+    set_str(w!("URLInfoAbout"), "https://github.com/woldbx/keyboard-wallpaper-autocomplete");
     set_dword(w!("NoModify"), 1);
     set_dword(w!("NoRepair"), 1);
     let kb = std::fs::metadata(exe()).map(|m| (m.len() / 1024) as u32).unwrap_or(0);

@@ -8,15 +8,15 @@ One small program. No browser engine, no Wallpaper Engine, no admin rights neede
 
 ![Idle](docs/idle.png)
 
-| Typing on the desktop | Typing a keyword |
-|---|---|
-| ![Typing](docs/typing.png) | ![Keyword](docs/keyword.png) |
+| Typing on the desktop | Autocomplete | Typing a keyword |
+|---|---|---|
+| ![Typing](docs/typing.png) | ![Autocomplete](docs/autocomplete.png) | ![Keyword](docs/keyword.png) |
 
 ## Features
 
 - **Keys light up** when you press them, anywhere in Windows, and fade out softly.
 - **Typed text** floats above the keyboard and fades letter by letter, so there's never much on screen. It only appears while you're on the desktop (the desktop has the focus, or nothing but the desktop is on screen), never while you type in an app.
-- **Installed apps**: the background app checks the Start menu's app list every few seconds. New apps are picked up automatically, without a restart or a `keywords.json` entry.
+- **Installed apps, always up to date**: a built-in auto-updater keeps a list of your installed apps (`apps.json`). When you install or remove a program or Store app, Windows tells the wallpaper and the list updates within seconds. No restart, no `keywords.json` entry, no scanning in a loop.
 - **Autocomplete**: type part of an app name on the desktop and the full name appears above the typed text. Matching ignores case, spaces and punctuation, so `vis` or `visual st` proposes *Visual Studio Code*, and `chr` proposes *Google Chrome*. Press `Tab` or `Enter` to open it.
 - **Suggestions stay while you type**: the typed text and the proposed app stay on screen for the whole typing session, including long names and spaces. They only clear after you stop typing.
 - **Keywords**: type `chrome`, `notes`, `files`, ... on the desktop and that app opens and comes to the front, even if it was already running or minimized. The word and its keys flash green. You can add your own.
@@ -72,6 +72,9 @@ Right-click the tray icon:
 | `layout` | `auto` | `auto`, `iso` (European, tall Enter) or `ansi` (US) |
 | `pauseInFullscreen` | `true` | Stop drawing while a full-screen app runs |
 | `winKeyShowsDesktop` | `false` | `true`: pressing the Windows key on its own shows the desktop (like `Win + D`) instead of opening Start; press it again to get your windows back. Shortcuts like `Win + E` still work, and Start still opens with a click or `Ctrl + Esc` |
+| `discoverApps` | `true` | Suggest installed apps while you type (see [Installed apps](#installed-apps-and-autocomplete)). `false`: only `keywords.json` |
+| `hiddenApps` | `[]` | App names never suggested, e.g. `["Kali*", "*Documentation*", "Steam Support Center"]`. `*` matches anything, case doesn't matter |
+| `updateKeywords` | `true` | When an app comes back under a new app ID (reinstalled, moved to another folder), fix the `keywords.json` entries that opened it |
 
 If a value is wrong (e.g. a missing comma), the last working settings stay in use and the reason is written to `log.txt` in the same folder.
 
@@ -79,7 +82,37 @@ To use a custom font, put the font file in the settings folder and set `"font"` 
 
 ## Installed apps and autocomplete
 
-The background app scans the Windows Start menu's **All apps** list (classic programs and Store apps) at launch and every 4 seconds. Apps installed while it runs appear automatically. `log.txt` shows the number of detected apps and logs `new app detected: …` when an app is added.
+### The auto-updater
+
+The wallpaper keeps `%APPDATA%\Keyboard Wallpaper\apps.json` up to date with every app in the Start menu's **All apps** list: classic programs, Store/MSIX apps and the shortcuts installers create. It is on by default; there is nothing to set up.
+
+It doesn't scan in a loop. It waits for Windows to report a change in the places installers touch:
+
+| Watched | Catches |
+|---|---|
+| Your Start menu folder and the one for all users | Programs that add or remove a shortcut (almost all installers) |
+| The `Uninstall` registry keys (current user, all users, 32-bit) | The entries behind Settings → Apps |
+| Your Store package list in the registry | Store and MSIX apps |
+
+After a change it scans the app list a few times over the next 20 seconds (Windows updates the list a moment after the installer, and many installers create the shortcut last). A new app usually shows up within 5–10 seconds. A full scan every 10 minutes catches anything Windows didn't report. Changes made while the wallpaper wasn't running are picked up when it starts.
+
+What the auto-updater changes:
+
+- **`apps.json`**: the installed apps (name and how to open them). It is rewritten whenever the list changes, so don't edit it. To hide an app, use `hiddenApps` in `settings.json`; for your own words, use `keywords.json`.
+- **`keywords.json`**: only if an app comes back under a new app ID (uninstalled and installed again, or moved to another folder): entries that opened the old ID are switched to the new one, and nothing else in the file changes. Turn this off with `"updateKeywords": false`. A keyword whose app was removed is only reported in `log.txt`, never deleted.
+- **`log.txt`**: `new app detected: …`, `app removed: …`, `app reinstalled under a new ID: …`, and keywords that point at an app that's gone.
+
+Uninstallers, read-me files and help pages from the Start menu are left out of autocomplete.
+
+From PowerShell you can also refresh the list once, e.g. from a script or a scheduled task:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Keyboard Wallpaper\keyboard-wallpaper.exe" --update-apps | Write-Output
+```
+
+`--watch-apps 60` runs only the auto-updater for 60 seconds and prints every app that is installed or removed meanwhile. Use it to check that a new app is picked up. Neither command needs the wallpaper to be running, and neither touches it.
+
+### Autocomplete
 
 When you're on the desktop, type any part of an app's name:
 
@@ -87,7 +120,7 @@ When you're on the desktop, type any part of an app's name:
 - `chr` proposes *Google Chrome*; `edge` proposes *Microsoft Edge*.
 - Spaces, punctuation and case are ignored for matching. Text before the app name is ignored too, so `open vis` works.
 
-The proposed app name appears in green above the typed text. It stays there as long as you keep typing, even for long names, and only clears after a 5-second idle pause. Press `Tab` or `Enter` to open the proposed app. The space bar continues typing a multi-word name. `Esc` clears the text.
+The proposed app name appears in green above the typed text. It stays there as long as you keep typing, even for long names, and only clears after a 5-second idle pause. Press `Tab` or `Enter` to open the proposed app; that key press goes only to the wallpaper, so Explorer doesn't also open a desktop icon it selected while you typed. The space bar continues typing a multi-word name. `Esc` clears the text.
 
 Entries in `keywords.json` still open as soon as their keyword is typed. They also appear in autocomplete while you type their prefix.
 
@@ -147,8 +180,9 @@ The program has to see your keystrokes to light up the keys, so here is exactly 
 - Text and keywords are only processed while the desktop has the focus. In apps (browsers, chats, password fields) only the key *positions* light up, no characters are read.
 - The typed text on screen goes away a few seconds after you stop typing and is not stored.
 - `log.txt` contains only start/stop messages, settings errors, which keyword or app opened, and the app names detected or removed during automatic app discovery.
+- `apps.json` lists the names of installed apps and how to open them, nothing else. Like everything else, it stays on this PC.
 - The keys are passed on to Windows unchanged. The one exception is optional: with `winKeyShowsDesktop`, a lone Windows key press is turned into `Win + D`.
-- The source code is all here, about 2,000 lines of Rust: [`src/`](src).
+- The source code is all here, about 3,500 lines of Rust: [`src/`](src).
 
 Some games' anti-cheat systems dislike programs that watch the keyboard. With `pauseInFullscreen` the wallpaper stops drawing during full-screen games, but the keyboard hook stays active. If a game complains, quit the wallpaper while you play.
 
@@ -159,6 +193,7 @@ Some games' anti-cheat systems dislike programs that watch the keyboard. With `p
 | Nothing appears | Look at `%APPDATA%\Keyboard Wallpaper\log.txt`. If it says "could not find the desktop window", restart Explorer (Task Manager → Windows Explorer → Restart). The wallpaper re-attaches by itself. |
 | Typed text doesn't show | Click an empty spot on the desktop first. Text only shows while you're on the desktop. |
 | The Windows key opens Start | Set `"winKeyShowsDesktop": true` in `settings.json`. |
+| A new app isn't suggested | Check `log.txt` for `new app detected`. Apps without a Start menu entry can't be found; add them to `keywords.json`. Also check `hiddenApps`, and that `showText` is on (suggestions show above the typed text). `keyboard-wallpaper.exe --update-apps` refreshes the list by hand. |
 | A keyword doesn't open anything | Check `open` in `keywords.json` (`\\` instead of `\`, correct app ID from `Get-StartApps`) and look at `log.txt`. |
 | Wrong layout (Enter key shape) | Set `"layout": "iso"` or `"ansi"` in `settings.json`. |
 | A different font is used | The font isn't installed. `OCR A Extended` comes with Microsoft Office; use e.g. `Bahnschrift` or `Consolas` otherwise. |
@@ -169,14 +204,14 @@ Some games' anti-cheat systems dislike programs that watch the keyboard. With `p
 You need [Rust](https://rustup.rs) and the Visual Studio C++ Build Tools (rustup offers to install them).
 
 ```powershell
-git clone https://github.com/simonholzer/keyboard-wallpaper
-cd keyboard-wallpaper
+git clone https://github.com/woldbx/keyboard-wallpaper-autocomplete
+cd keyboard-wallpaper-autocomplete
 cargo build --release
 ```
 
 The program is then at `target\release\keyboard-wallpaper.exe`.
 
-Render the README screenshots: `keyboard-wallpaper.exe --screenshot out.png idle|typing|keyword [iso|ansi] [width height]`
+Render the README screenshots: `keyboard-wallpaper.exe --screenshot out.png idle|typing|suggest|keyword [iso|ansi] [width height]`
 
 ## How it works
 
@@ -185,6 +220,7 @@ Render the README screenshots: `keyboard-wallpaper.exe --screenshot out.png idle
 - **Keys**: a low-level keyboard hook (`WH_KEYBOARD_LL`) reports key positions. Characters come from `ToUnicodeEx` with your active layout, including AltGr and dead keys (`^` + `e` = `ê`), without disturbing the app you type in.
 - **Keywords** are opened through `explorer.exe`. Windows normally won't let a background program put a window in front (it only flashes in the taskbar), so for a few seconds the app looks for the window that the keyword opened or changed (for example Chrome adding a tab to a minimized window) and brings it forward.
 - **Settings** are plain JSON files checked twice a second for changes.
+- **Installed apps** come from the shell's Applications folder (`shell:AppsFolder`, the Start menu's "All apps"). A background thread sleeps on change notifications for the Start menu folders (`FindFirstChangeNotification`) and the uninstall and package registry keys (`RegNotifyChangeKeyValue`), and rescans only after a change ([`src/appwatch.rs`](src/appwatch.rs)).
 
 ## macOS
 
@@ -258,8 +294,8 @@ The same rules as on Windows apply: no network connections, nothing typed is sav
 On a Mac with Xcode or the Xcode command line tools (`xcode-select --install`):
 
 ```bash
-git clone https://github.com/simonholzer/keyboard-wallpaper
-cd keyboard-wallpaper
+git clone https://github.com/woldbx/keyboard-wallpaper-autocomplete
+cd keyboard-wallpaper-autocomplete
 mac/build-app.sh
 ```
 
@@ -342,8 +378,8 @@ The same rules as on Windows apply: no network connections, nothing typed is sav
 
 ```bash
 sudo apt install build-essential libgtk-3-dev libgtk-layer-shell-dev   # Ubuntu/Debian
-git clone https://github.com/simonholzer/keyboard-wallpaper
-cd keyboard-wallpaper/linux
+git clone https://github.com/woldbx/keyboard-wallpaper-autocomplete
+cd keyboard-wallpaper-autocomplete/linux
 cargo build --release
 ```
 

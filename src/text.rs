@@ -7,6 +7,8 @@ use std::time::Instant;
 
 pub const FADE_TIME: f32 = 0.55; // seconds
 const CLEAR_TIME: f32 = 0.3; // Enter / Esc: everything goes quickly
+/// Most letters kept on screen (the same limit as the keyword matcher).
+const MAX_LETTERS: usize = 80;
 
 #[derive(Clone, Debug)]
 pub struct Letter {
@@ -46,6 +48,9 @@ impl Line {
         for ch in s.chars() {
             self.letters.push(Letter { ch, born: now, delay: stay, dur: FADE_TIME, keyword: false });
         }
+        // a long paragraph typed without a pause would otherwise shrink the
+        // text more and more (the renderer fits the whole line on screen)
+        if self.letters.len() > MAX_LETTERS { self.letters.drain(..self.letters.len() - MAX_LETTERS); }
     }
     pub fn hold(&mut self) { self.held = true; }
     /// Starts the normal fade after the typing session ends.
@@ -135,6 +140,9 @@ mod tests {
         assert!(!line.tick(later));
         assert_eq!(line.letters.len(), 13);
         assert_eq!(line.letters[0].state(later, true), Some((1.0, 1.0)));
+
+        line.push(&"x".repeat(200), 0.01);
+        assert_eq!(line.letters.len(), MAX_LETTERS);
 
         line.release(0.01);
         assert!(!line.tick(later + std::time::Duration::from_secs(2)));

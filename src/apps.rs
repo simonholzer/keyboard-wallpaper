@@ -1,7 +1,7 @@
 //! Installed apps from Windows' Applications folder (the Start menu's
 //! "All apps" list). This includes classic desktop programs and Store apps.
-//! A background thread calls `installed()` again every few seconds, so an app
-//! installed while the wallpaper runs is picked up without a restart.
+//! The app watcher (appwatch.rs) calls `installed()` again whenever Windows
+//! reports an install or uninstall, so new apps show up without a restart.
 
 use crate::autocomplete::normalize;
 use crate::config::Keyword;
@@ -28,8 +28,7 @@ pub fn installed() -> Result<Vec<Keyword>, String> {
                 let Some(id) = display_name(&item, SIGDN_PARENTRELATIVEPARSING) else { continue };
                 let name = name.trim().to_string();
                 let id = id.trim().to_string();
-                // Skip broken Start menu entries whose name is a raw resource.
-                if name.is_empty() || id.is_empty() || name.starts_with("@{") { continue; }
+                if !wanted(&name, &id) { continue; }
                 let word = normalize(&name);
                 if word.is_empty() || !seen.insert(word.clone()) { continue; }
                 let open = format!("shell:AppsFolder\\{id}");
@@ -43,10 +42,40 @@ pub fn installed() -> Result<Vec<Keyword>, String> {
     }
 }
 
+/// Leaves out entries nobody wants to open by accident from autocomplete:
+/// broken names (a raw resource string), uninstallers and documents such as
+/// read-me files or help pages that installers put into the Start menu.
+pub fn wanted(name: &str, id: &str) -> bool {
+    if name.is_empty() || id.is_empty() || name.starts_with("@{") { return false; }
+    let lower = name.to_lowercase();
+    if ["uninstall", "deinstall", "désinstaller", "desinstalar", "disinstalla"].iter().any(|w| lower.contains(w)) {
+        return false;
+    }
+    let id = id.to_lowercase();
+    ![".txt", ".pdf", ".chm", ".rtf", ".htm", ".html", ".md", ".log", ".ini"].iter().any(|ext| id.ends_with(ext))
+}
+
 unsafe fn display_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
     let p: PWSTR = item.GetDisplayName(kind).ok()?;
     if p.is_null() { return None; }
     let s = p.to_string().ok();
     CoTaskMemFree(Some(p.0 as *const _));
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wanted;
+
+    #[test]
+    fn skips_uninstallers_and_documents() {
+        assert!(wanted("Visual Studio Code", "Microsoft.VisualStudioCode"));
+        assert!(wanted("Google Chrome", "Chrome"));
+        assert!(!wanted("Uninstall Zoom", "{7C5A40EF}\\Zoom\\uninstall.exe"));
+        assert!(!wanted("7-Zip Deinstallieren", "x"));
+        assert!(!wanted("Read me", "{6D809377}\\App\\readme.txt"));
+        assert!(!wanted("Help", "C:\\App\\help.CHM"));
+        assert!(!wanted("@{Microsoft.Foo?ms-resource://x}", "Microsoft.Foo!App"));
+        assert!(!wanted("", "x"));
+    }
 }

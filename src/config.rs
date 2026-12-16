@@ -13,6 +13,8 @@ pub fn dir() -> PathBuf {
 pub fn settings_path() -> PathBuf { dir().join("settings.json") }
 pub fn keywords_path() -> PathBuf { dir().join("keywords.json") }
 pub fn log_path() -> PathBuf { dir().join("log.txt") }
+/// Installed apps, written by the app watcher (see appwatch.rs).
+pub fn apps_path() -> PathBuf { dir().join("apps.json") }
 
 /// Resolves the `font` setting to a font file. Absolute paths are used as-is;
 /// relative paths are relative to the settings folder.
@@ -59,6 +61,9 @@ struct RawSettings {
     layout: String,
     pause_in_fullscreen: bool,
     win_key_shows_desktop: bool,
+    discover_apps: bool,
+    hidden_apps: Vec<String>,
+    update_keywords: bool,
 }
 
 impl Default for RawSettings {
@@ -79,6 +84,9 @@ impl Default for RawSettings {
             layout: "auto".into(),
             pause_in_fullscreen: true,
             win_key_shows_desktop: false,
+            discover_apps: true,
+            hidden_apps: Vec::new(),
+            update_keywords: true,
         }
     }
 }
@@ -101,6 +109,12 @@ pub struct Settings {
     pub layout: String,
     pub pause_in_fullscreen: bool,
     pub win_key_shows_desktop: bool,
+    /// suggest installed apps (Start menu) while typing
+    pub discover_apps: bool,
+    /// app names (with * wildcards) never suggested
+    pub hidden_apps: Vec<String>,
+    /// fix keywords.json entries whose app was reinstalled under a new ID
+    pub update_keywords: bool,
 }
 
 impl Default for Settings {
@@ -126,11 +140,14 @@ fn convert(r: RawSettings) -> Settings {
         layout: r.layout.to_lowercase(),
         pause_in_fullscreen: r.pause_in_fullscreen,
         win_key_shows_desktop: r.win_key_shows_desktop,
+        discover_apps: r.discover_apps,
+        hidden_apps: r.hidden_apps.into_iter().map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect(),
+        update_keywords: r.update_keywords,
     }
 }
 
 const DEFAULT_SETTINGS: &str = r##"{
-  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US). font: an installed font name or a path to a .ttf/.otf/.ttc file (relative paths use this folder). winKeyShowsDesktop: true = pressing the Windows key on its own shows the desktop (press again to get your windows back) instead of opening Start; Start still opens with Ctrl+Esc or a click.",
+  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US). font: an installed font name or a path to a .ttf/.otf/.ttc file (relative paths use this folder). winKeyShowsDesktop: true = pressing the Windows key on its own shows the desktop (press again to get your windows back) instead of opening Start; Start still opens with Ctrl+Esc or a click. discoverApps: suggest installed apps while you type; the list in apps.json updates by itself when apps are installed or removed. hiddenApps: app names never suggested, * matches anything (e.g. \"Uninstall*\"). updateKeywords: fix keywords.json entries when their app is reinstalled under a new ID.",
   "keyColor": "#EDEDF2",
   "keywordColor": "#66D999",
   "outlineColor": "#FFFFFF",
@@ -145,7 +162,10 @@ const DEFAULT_SETTINGS: &str = r##"{
   "verticalPosition": 50,
   "layout": "auto",
   "pauseInFullscreen": true,
-  "winKeyShowsDesktop": false
+  "winKeyShowsDesktop": false,
+  "discoverApps": true,
+  "hiddenApps": [],
+  "updateKeywords": true
 }
 "##;
 
@@ -180,6 +200,28 @@ pub struct Keyword {
     /// taskbar app ID the window must have (e.g. one Chrome profile); found
     /// from a Chrome shortcut with --profile-directory when not given
     pub app_id: Option<String>,
+}
+
+/// True if `name` matches one of the (lower-case) `hiddenApps` patterns.
+/// `*` stands for any text; matching ignores case.
+pub fn is_hidden(name: &str, patterns: &[String]) -> bool {
+    let name = name.trim().to_lowercase();
+    patterns.iter().any(|p| glob(p, &name))
+}
+
+fn glob(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 { return pattern == text; }
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if !text.starts_with(first) || text.len() < first.len() + last.len() || !text.ends_with(last) { return false; }
+    let mut rest = &text[first.len()..text.len() - last.len()];
+    for mid in &parts[1..parts.len() - 1] {
+        match rest.find(mid) {
+            Some(i) => rest = &rest[i + mid.len()..],
+            None => return false,
+        }
+    }
+    true
 }
 
 /// Re-reads a file only when its modification time changed.
@@ -286,6 +328,31 @@ pub fn reset_log() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_app_patterns() {
+        let p = vec!["uninstall*".to_string(), "*help*".to_string(), "zoom".to_string(), "a*b*c".to_string()];
+        assert!(is_hidden("Uninstall Foo", &p));
+        assert!(is_hidden("Foo Help Center", &p));
+        assert!(is_hidden("ZOOM", &p));
+        assert!(!is_hidden("Zoom Workplace", &p));
+        assert!(is_hidden("aXbYc", &p));
+        assert!(!is_hidden("ac", &p));
+        assert!(!is_hidden("Chrome", &[]));
+    }
+
+    #[test]
+    fn default_settings_parse_and_new_options() {
+        let s = parse_settings(DEFAULT_SETTINGS).unwrap();
+        assert!(s.discover_apps && s.update_keywords && s.hidden_apps.is_empty());
+        // older settings.json files without the new options keep working
+        let s = parse_settings(r##"{ "keyColor": "#FF0000" }"##).unwrap();
+        assert!(s.discover_apps);
+        let s = parse_settings(r#"{ "discoverApps": false, "hiddenApps": [" Uninstall* ", ""], "updateKeywords": false }"#).unwrap();
+        assert!(!s.discover_apps && !s.update_keywords);
+        assert_eq!(s.hidden_apps, vec!["uninstall*".to_string()]);
+        assert!(parse_keywords(DEFAULT_KEYWORDS).unwrap().len() >= 4);
+    }
 
     #[test]
     fn font_path_resolves_relative_and_absolute() {

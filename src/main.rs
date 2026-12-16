@@ -5,6 +5,7 @@
 //! Typing a keyword on the desktop opens a program.
 
 mod apps;
+mod appwatch;
 mod autocomplete;
 mod config;
 mod desktop;
@@ -67,9 +68,10 @@ struct App {
     translator: input::Translator,
     matcher: input::Matcher,
     suggestion: Option<Keyword>,
-    discovered: Vec<Keyword>,            // installed apps found automatically
+    all_apps: Vec<Keyword>,              // installed apps (apps.json, kept up to date by appwatch.rs)
+    discovered: Vec<Keyword>,            // ... minus hiddenApps, or nothing with discoverApps off
     apps_rx: std::sync::mpsc::Receiver<Vec<Keyword>>,
-    apps_ready: bool,
+    swallow_up: Option<u32>,             // key whose release is held back (Enter/Tab that opened an app)
     launches: Vec<Keyword>,
     paused: bool,
     busy: bool,
@@ -105,6 +107,10 @@ fn main() {
     }
 
     let flag = |f: &str| args.iter().any(|a| a == f);
+    if flag("--update-apps") || flag("--watch-apps") {
+        app_cli(&args);
+        return;
+    }
     if flag("--uninstall") {
         // from Settings > Apps
         if install::ask("Remove Keyboard Wallpaper from this PC?\n\nYour settings and keywords in %APPDATA%\\Keyboard Wallpaper are kept.", "Uninstall Keyboard Wallpaper") {
@@ -164,7 +170,7 @@ fn main() {
             layout_kind: layout::Kind::Iso, keys: Vec::new(), vis: Vec::new(), index: HashMap::new(),
             held: HashMap::new(), line: text::Line::default(), translator: input::Translator::new(),
             matcher: input::Matcher::default(), suggestion: None,
-            discovered: Vec::new(), apps_rx, apps_ready: false, launches: Vec::new(),
+            all_apps: appwatch::load(), discovered: Vec::new(), apps_rx, swallow_up: None, launches: Vec::new(),
             paused: false, busy: false, animating: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
@@ -175,8 +181,9 @@ fn main() {
             win_other: false,
         };
         reload_config(&mut app);
+        filter_apps(&mut app);
         APP.with(|a| *a.borrow_mut() = Some(app));
-        start_app_discovery(apps_tx);
+        appwatch::start(apps_tx);
 
         create_wall();
         add_tray(host);
@@ -297,10 +304,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let extended = k.flags.0 & LLKHF_EXTENDED.0 != 0;
         let hold_back = win_key(k.vkCode, down);
-        on_key(k.vkCode, k.scanCode, extended, down);
-        // the only key ever held back: a lone Windows key release, when
-        // winKeyShowsDesktop is on (it is sent again right away, see WM_WINKEY)
-        if hold_back { return LRESULT(1); }
+        let swallow = on_key(k.vkCode, k.scanCode, extended, down);
+        // keys held back: a lone Windows key release when winKeyShowsDesktop
+        // is on (it is sent again right away, see WM_WINKEY), and the Enter or
+        // Tab press (and its release) that opened a suggested app - otherwise
+        // Explorer would also open the desktop icon its type-ahead selected
+        if hold_back || swallow { return LRESULT(1); }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
@@ -328,8 +337,10 @@ fn win_key(vk: u32, down: bool) -> bool {
     }).unwrap_or(false)
 }
 
-fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
+/// Handles a key press or release; true if the key must not reach Windows.
+fn on_key(vk: u32, sc: u32, extended: bool, down: bool) -> bool {
     let mods = input::current_mods();
+    let mut swallow = false;
     let launch = with_app(|a| {
         let code = input::key_code(vk, sc, extended);
         let now = Instant::now();
@@ -337,8 +348,11 @@ fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
         if !down {
             a.held.remove(&code);
             if let Some(i) = idx { a.vis[i].held = false; a.vis[i].last_up = Some(now); }
+            if a.swallow_up == Some(vk) { a.swallow_up = None; swallow = true; }
             return false;
         }
+        // auto-repeat of a held-back Enter/Tab
+        if a.swallow_up == Some(vk) { swallow = true; return false; }
         let repeat = a.held.insert(code, vk).is_some();
         if let Some(i) = idx { a.vis[i].held = true; }
         if vk == 0x14 && !repeat { a.translator.caps = !a.translator.caps; }
@@ -352,6 +366,8 @@ fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
         if !repeat && matches!(vk, 0x09 | 0x0D) {
             if let Some(app) = accept_suggestion(a, now) {
                 a.launches.push(app);
+                a.swallow_up = Some(vk);
+                swallow = true;
                 return true;
             }
         }
@@ -391,6 +407,7 @@ fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
         }
     }
     request_frame();
+    swallow
 }
 
 unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
@@ -404,7 +421,14 @@ fn reload_config(a: &mut App) -> bool {
     let mut changed = false;
     if let Some(text) = a.settings_file.changed() {
         match config::parse_settings(&text) {
-            Ok(s) => { a.settings = s; changed = true; config::log("settings loaded"); }
+            Ok(s) => {
+                a.settings = s;
+                changed = true;
+                appwatch::ENABLED.store(a.settings.discover_apps, std::sync::atomic::Ordering::Relaxed);
+                appwatch::UPDATE_KEYWORDS.store(a.settings.update_keywords, std::sync::atomic::Ordering::Relaxed);
+                filter_apps(a);
+                config::log("settings loaded");
+            }
             Err(e) => config::log(&format!("settings.json has an error, keeping the old settings: {e}")),
         }
         let kind = match a.settings.layout.as_str() {
@@ -465,53 +489,71 @@ fn accept_suggestion(a: &mut App, now: Instant) -> Option<Keyword> {
     Some(app)
 }
 
-/// Background app discovery: scan the Start menu list now, then every few
-/// seconds, and tell the UI thread when the list changed.
-fn start_app_discovery(tx: std::sync::mpsc::Sender<Vec<Keyword>>) {
-    std::thread::spawn(move || {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let mut last: Option<Vec<Keyword>> = None;
-        let mut last_error: Option<String> = None;
-        loop {
-            match apps::installed() {
-                Ok(list) => {
-                    last_error = None;
-                    if last.as_ref() != Some(&list) {
-                        if tx.send(list.clone()).is_err() { break; }
-                        last = Some(list);
-                    }
-                }
-                Err(e) => {
-                    if last_error.as_deref() != Some(e.as_str()) {
-                        config::log(&format!("could not list installed apps: {e}"));
-                        last_error = Some(e);
-                    }
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_secs(4));
-        }
-    });
+/// The installed apps autocomplete may suggest: all of them minus
+/// `hiddenApps`, or none while `discoverApps` is off.
+fn filter_apps(a: &mut App) {
+    a.discovered = if a.settings.discover_apps {
+        a.all_apps.iter().filter(|k| !config::is_hidden(&k.label, &a.settings.hidden_apps)).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    refresh_suggestion(a);
 }
 
-/// Picks up app list updates on the UI thread and logs new or removed apps.
+/// Picks up new app lists from the watcher thread (appwatch.rs, which also
+/// logs what changed and keeps apps.json up to date).
 fn receive_apps(a: &mut App) -> bool {
     let mut updated = false;
     while let Ok(list) = a.apps_rx.try_recv() {
-        let labels = |apps: &[Keyword]| apps.iter().map(|k| k.label.clone()).collect::<std::collections::BTreeSet<_>>();
-        if !a.apps_ready {
-            config::log(&format!("detected {} installed app{}", list.len(), if list.len() == 1 { "" } else { "s" }));
-            a.apps_ready = true;
-        } else {
-            let old = labels(&a.discovered);
-            let new = labels(&list);
-            for name in new.difference(&old) { config::log(&format!("new app detected: {name}")); }
-            for name in old.difference(&new) { config::log(&format!("app removed: {name}")); }
-        }
-        a.discovered = list;
-        refresh_suggestion(a);
+        a.all_apps = list;
         updated = true;
     }
+    if updated { filter_apps(a); }
     updated
+}
+
+/// `--update-apps`: refresh apps.json once and print what changed.
+/// `--watch-apps [seconds]`: run the watcher without the wallpaper (default
+/// 60 s) and print every change - for testing and troubleshooting.
+fn app_cli(args: &[String]) {
+    // print to the console we were started from, if any
+    unsafe { let _ = windows::Win32::System::Console::AttachConsole(windows::Win32::System::Console::ATTACH_PARENT_PROCESS); }
+    let _ = std::fs::create_dir_all(config::dir());
+    if args.iter().any(|a| a == "--update-apps") {
+        let (before, after) = appwatch::update_once();
+        match after {
+            Some(list) if !before.is_empty() && list == before => println!("apps.json is up to date: {} apps", list.len()),
+            Some(list) => {
+                let d = appwatch::diff(&before, &list);
+                println!("apps.json updated: {} apps ({} new, {} removed, {} moved)", list.len(), d.added.len(), d.removed.len(), d.moved.len());
+                // the very first run lists everything: just the count then
+                if !before.is_empty() { for k in &d.added { println!("  + {}", k.label); } }
+                for k in &d.removed { println!("  - {}", k.label); }
+                for (_, n) in &d.moved { println!("  ~ {}", n.label); }
+            }
+            None if before.is_empty() => println!("could not list the installed apps, see {}", config::log_path().display()),
+            None => println!("apps.json is up to date: {} apps", before.len()),
+        }
+        println!("{}", config::apps_path().display());
+        return;
+    }
+    let secs = args.iter().position(|a| a == "--watch-apps").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(60u64);
+    println!("watching for app installs for {secs} s ...");
+    let mut prev: Option<Vec<Keyword>> = None;
+    appwatch::run(|list| {
+        match &prev {
+            None => println!("{} apps", list.len()),
+            Some(old) => {
+                let d = appwatch::diff(old, &list);
+                for k in &d.added { println!("+ {}  ({})", k.label, k.open); }
+                for k in &d.removed { println!("- {}", k.label); }
+                for (_, n) in &d.moved { println!("~ {}  ({})", n.label, n.open); }
+            }
+        }
+        prev = Some(list);
+        true
+    }, Some(std::time::Duration::from_secs(secs)));
+    println!("done");
 }
 
 fn housekeeping() {
@@ -815,7 +857,7 @@ fn shutdown() {
 
 // ------------------------------------------------------------------ screenshots
 
-/// keyboard-wallpaper.exe --screenshot out.png idle|typing|keyword [iso|ansi] [width height]
+/// keyboard-wallpaper.exe --screenshot out.png idle|typing|suggest|keyword [iso|ansi] [width height]
 fn screenshot(args: &[String]) {
     let path = args.first().cloned().unwrap_or_else(|| "screenshot.png".into());
     let scene = args.get(1).map(String::as_str).unwrap_or("idle");
@@ -836,6 +878,11 @@ fn screenshot(args: &[String]) {
     };
     match scene {
         "typing" => { line.push("hello world", 3600.0); light(&mut vis, &[0x20], false); }
+        "suggest" => {
+            line.push("visual st", 3600.0);
+            line.hold();
+            light(&mut vis, &[0x1F], false);
+        }
         "keyword" => {
             line.push("claude", 3600.0);
             line.mark_keyword(6);
@@ -843,7 +890,8 @@ fn screenshot(args: &[String]) {
         }
         _ => {}
     }
-    if let Err(e) = render::render_png(&path, width, height, &s, &keys, &vis, &mut line, None, now) {
+    let suggestion = (scene == "suggest").then_some("Visual Studio Code");
+    if let Err(e) = render::render_png(&path, width, height, &s, &keys, &vis, &mut line, suggestion, now) {
         eprintln!("screenshot failed: {e}");
     }
 }
