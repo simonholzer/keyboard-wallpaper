@@ -1,0 +1,45 @@
+name: macOS build
+
+on:
+  push:
+    paths: ["mac/**", ".github/workflows/mac.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the app (Apple Silicon + Intel)
+        run: mac/build-app.sh
+
+      - name: Self-test
+        run: '"mac/build/Keyboard Wallpaper.app/Contents/MacOS/KeyboardWallpaper" --selftest'
+
+      - name: Render screenshots
+        run: |
+          B="mac/build/Keyboard Wallpaper.app/Contents/MacOS/KeyboardWallpaper"
+          mkdir -p shots
+          for s in idle typing keyword; do "$B" --screenshot "shots/mac-$s.png" "$s" iso 1600 1000; done
+          "$B" --screenshot shots/mac-ansi.png typing ansi 1600 1000
+
+      - name: Run the app and capture the desktop
+        continue-on-error: true
+        run: |
+          open "mac/build/Keyboard Wallpaper.app"
+          sleep 8
+          screencapture -x shots/live-desktop.png
+          cat "$HOME/Library/Application Support/Keyboard Wallpaper/log.txt" || true
+          pkill -f KeyboardWallpaper || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Keyboard-Wallpaper-mac
+          path: mac/build/Keyboard-Wallpaper-mac.zip
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots

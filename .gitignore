@@ -1,2 +1,4 @@
 /target
 *.log
+/mac/.build
+/mac/build
