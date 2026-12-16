@@ -1,8 +1,10 @@
 # Keyboard Wallpaper
 
-A live desktop wallpaper for Windows 10 and 11. A clean keyboard outline sits on your desktop, keys light up as you press them, what you type on the desktop floats above it and fades away, and typing a keyword like `chrome` opens that app.
+A live desktop wallpaper for **Windows 10/11** and **macOS 13+**. A clean keyboard outline sits on your desktop, keys light up as you press them, what you type on the desktop floats above it and fades away, and typing a keyword like `chrome` opens that app.
 
-One small program (~400 KB). No browser engine, no Wallpaper Engine, no installer. It uses about 60 MB of memory and no CPU while you don't type.
+One small program. No browser engine, no Wallpaper Engine, no installer. It uses about 60 MB of memory and no CPU while you don't type.
+
+> **Mac users:** jump to [macOS](#macos). Everything else below describes the Windows version.
 
 ![Idle](docs/idle.png)
 
@@ -148,6 +150,77 @@ Render the README screenshots: `keyboard-wallpaper.exe --screenshot out.png idle
 - **Keys**: a low-level keyboard hook (`WH_KEYBOARD_LL`) reports key positions. Characters come from `ToUnicodeEx` with your active layout, including AltGr and dead keys (`^` + `e` = `ê`), without disturbing the app you type in.
 - **Keywords** are opened through `explorer.exe`, so the new window comes to the front.
 - **Settings** are plain JSON files checked twice a second for changes.
+
+## macOS
+
+![Mac version](docs/mac-keyword.png)
+
+The Mac version lives in [`mac/`](mac). It is a native Swift app for macOS 13 (Ventura) and newer, on Apple Silicon and Intel. It works like the Windows version and reads the same settings. It has a MacBook-style bottom row with fn ⌃ ⌥ ⌘ and the arrow keys.
+
+> The Mac version is new and has been tested on GitHub's macOS build machines, but not much on real Macs yet. If something doesn't work, please [open an issue](../../issues) and attach `log.txt` (see below).
+
+### Install
+
+1. Download `Keyboard-Wallpaper-mac.zip` from the [latest release](../../releases/latest) and unzip it.
+2. Move **Keyboard Wallpaper.app** into your **Applications** folder.
+3. Open it. macOS will say it can't check the app for malware, because the app isn't signed with a paid Apple developer account. Click **Done** (not "Move to Trash"). Then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to "Keyboard Wallpaper", and confirm.
+4. macOS asks whether the app may **receive keystrokes**. Click **Open System Settings** and turn on **Keyboard Wallpaper** under **Input Monitoring**. The app needs this to light up the keys. If the keys stay dark after allowing it, quit the app from the menu bar and open it again.
+
+A keyboard icon appears in the menu bar at the top of the screen.
+
+### Menu bar
+
+| Item | What it does |
+|---|---|
+| Pause | Hides the wallpaper until you un-pause |
+| Settings… | Opens `settings.json` in your text editor |
+| Keywords… | Opens `keywords.json` |
+| Open Settings Folder | Opens `~/Library/Application Support/Keyboard Wallpaper` |
+| Start at Login | Starts the wallpaper when you log in |
+| Quit Keyboard Wallpaper | Closes it; your normal wallpaper is visible again |
+
+### Settings and keywords
+
+The files are in `~/Library/Application Support/Keyboard Wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen`: on a Mac, full-screen apps have their own Space, so the wallpaper isn't drawn there anyway.
+
+Macs don't come with the font *OCR A Extended*, so the app uses **Menlo** instead. Install OCR A, or set `"font"` to any font you have, e.g. `"Andale Mono"`, `"Courier New"` or `"SF Mono"` (if installed).
+
+Keywords on the Mac look like this:
+
+```json
+{
+  "chrome": { "label": "Chrome",    "open": "Google Chrome" },
+  "code":   { "label": "VS Code",   "open": "com.microsoft.VSCode" },
+  "dl":     { "label": "Downloads", "open": "~/Downloads" },
+  "mail":   { "label": "Mail",      "open": "https://mail.example.com" }
+}
+```
+
+`open` can be an app name as it appears in Applications, a bundle ID, a file or folder, or a link.
+
+**When does the desktop "have the focus"?** macOS has no single desktop window, so the app counts the desktop as focused after you **click an empty spot of the desktop**. It stays that way until you switch to another app, click a Finder window or use a ⌘ shortcut.
+
+### Remove it
+
+1. Menu bar icon → untick **Start at Login**, then **Quit Keyboard Wallpaper**.
+2. Delete **Keyboard Wallpaper.app** from Applications and the folder `~/Library/Application Support/Keyboard Wallpaper`.
+3. Optional: remove it from System Settings → Privacy & Security → Input Monitoring.
+
+### Privacy on the Mac
+
+The same rules as on Windows apply: no network connections, nothing typed is saved, text and keywords only while the desktop is focused. macOS hides keys typed in password fields (secure input) from all apps, including this one.
+
+### Build it yourself
+
+On a Mac with Xcode or the Xcode command line tools (`xcode-select --install`):
+
+```bash
+git clone https://github.com/simonholzer/keyboard-wallpaper
+cd keyboard-wallpaper
+mac/build-app.sh
+```
+
+The app is then in `mac/build/`. GitHub Actions builds it on every change to `mac/` ([workflow](.github/workflows/mac.yml)).
 
 ## License
 

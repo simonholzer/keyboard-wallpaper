@@ -131,6 +131,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func startTap() {
         if tap != nil { return }
+        // without the permission a tap may be created but never receives keys:
+        // ask once, then wait (housekeeping retries) until it is granted
+        if !CGPreflightListenEventAccess() {
+            if !needsPermission { Log.write("waiting for the Input Monitoring permission") }
+            needsPermission = true
+            if !askedPermission {
+                askedPermission = true
+                CGRequestListenEventAccess()   // shows the system prompt once
+            }
+            return
+        }
         var mask: CGEventMask = 0
         for t in [CGEventType.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown] {
             mask |= CGEventMask(1) << CGEventMask(t.rawValue)
@@ -260,7 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             requestFrame()
         }
         housekeepingTicks += 1
-        if tap == nil && housekeepingTicks % 4 == 0 { startTap() }
+        if tap == nil && housekeepingTicks % 2 == 0 { startTap() }
     }
 
     // MARK: menu bar
@@ -287,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(item)
         }
         if needsPermission {
-            add("⚠︎ Allow Input Monitoring…", #selector(openPermission))
+            add("⚠︎ Allow Input Monitoring… (then quit and reopen if keys stay dark)", #selector(openPermission))
             menu.addItem(.separator())
         }
         add("Pause", #selector(togglePause), on: paused)
