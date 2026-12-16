@@ -151,6 +151,8 @@ const DEFAULT_KEYWORDS: &str = r##"{
 struct RawKeyword {
     label: Option<String>,
     open: Option<String>,
+    switch: Option<bool>,
+    process: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +160,10 @@ pub struct Keyword {
     pub word: Vec<char>,
     pub label: String,
     pub open: String,
+    /// switch to the program's open window instead of starting it again
+    pub switch: bool,
+    /// program to look for (e.g. zen.exe); found from `open` when not given
+    pub process: Option<String>,
 }
 
 /// Re-reads a file only when its modification time changed.
@@ -196,7 +202,8 @@ pub fn parse_keywords(text: &str) -> Result<Vec<Keyword>, String> {
         let Some(open) = k.open.filter(|o| !o.trim().is_empty()) else { continue };
         let w: Vec<char> = word.to_lowercase().chars().collect();
         if w.is_empty() { continue; }
-        out.push(Keyword { label: k.label.unwrap_or_else(|| word.clone()), word: w, open });
+        out.push(Keyword { label: k.label.unwrap_or_else(|| word.clone()), word: w, open,
+                           switch: k.switch.unwrap_or(false), process: k.process.filter(|p| !p.trim().is_empty()) });
     }
     // longest first, so "notes2" wins over "notes"
     out.sort_by(|a, b| b.word.len().cmp(&a.word.len()));

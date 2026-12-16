@@ -172,8 +172,33 @@ fn file_name(path: &str) -> Option<String> {
     std::path::Path::new(path.trim_matches('"')).file_name().map(|f| f.to_string_lossy().to_lowercase())
 }
 
-/// The program a keyword target starts, if it can be known (.exe or shortcut).
-fn target_exe(target: &str) -> Option<String> {
+/// The newest window of a running program (file name like "zen.exe"), if any.
+pub fn running_window(exe: &str) -> Option<HWND> {
+    let me = std::process::id();
+    let exe = exe.to_lowercase();
+    // EnumWindows goes front to back: the first match is the one used last
+    top_windows().into_iter().find(|&h| {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
+        pid != me && !title(h).is_empty() && process_exe(pid).as_deref() == Some(exe.as_str())
+    })
+}
+
+/// The program a keyword target starts, if it can be known: an .exe, a
+/// shortcut, or a Start menu entry (shell:AppsFolder\...) of a desktop app.
+pub fn target_exe(target: &str) -> Option<String> {
+    let t0 = crate::input::expand_env(target);
+    if t0.to_lowercase().starts_with("shell:appsfolder\\") {
+        use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
+        use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
+        unsafe {
+            let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(t0.as_str()), None).ok()?;
+            let p = item.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+            let path = p.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            return if path.to_lowercase().ends_with(".exe") { file_name(&path) } else { None };
+        }
+    }
     let t = crate::input::expand_env(target);
     let lower = t.to_lowercase();
     if lower.ends_with(".exe") { return file_name(&t); }

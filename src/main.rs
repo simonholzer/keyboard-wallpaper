@@ -431,6 +431,23 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 unsafe { SetTimer(Some(hwnd), TIMER_FOCUS, 150, None); }
             }
             for k in list {
+                if k.switch {
+                    let exe = k.process.clone().or_else(|| focus::target_exe(&k.open));
+                    match exe.as_deref().and_then(focus::running_window) {
+                        Some(win) => {
+                            config::log(&format!("keyword '{}' -> switching to '{}'", k.word.iter().collect::<String>(), focus::title(win)));
+                            // bring it forward now, and retry for a moment if Windows refuses
+                            if focus::bring_to_front(win) != Some(true) {
+                                with_app(|a| a.flashed = vec![win]);
+                            } else {
+                                with_app(|a| a.watch = None);
+                            }
+                            continue;
+                        }
+                        None if exe.is_none() => config::log(&format!("keyword '{}': can't tell which program it opens - add \"process\": \"name.exe\"", k.word.iter().collect::<String>())),
+                        None => {}
+                    }
+                }
                 match input::launch(&k.open) {
                     Ok(()) => config::log(&format!("keyword '{}' -> {}", k.word.iter().collect::<String>(), k.label)),
                     Err(e) => config::log(&format!("could not open {}: {e}", k.open)),

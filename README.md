@@ -88,6 +88,9 @@ If a value is wrong (e.g. a missing comma), the last working settings stay in us
 
 - The keyword is the name on the left (letters and numbers, lowercase).
 - To open a program with extra options (e.g. a specific Chrome profile), make a Windows shortcut (`.lnk`) with those options and use its path as `open`.
+- Add `"switch": true` to jump to the program's window if it is already open, instead of starting it again (handy for browsers that would open a second window):
+  `"zen": { "label": "Zen", "open": "shell:AppsFolder\\F0DC299D809B9700", "switch": true }`.
+  The app works out the program from `open` (an `.exe`, a shortcut or a Start menu app). If it can't (Store apps), also add `"process": "name.exe"`.
 - `open` can be a program (`C:\\...\\app.exe`), a file, a folder, a web link, or a Store/Start-menu app as `shell:AppsFolder\\<AppID>`.
 - To find an app's ID, run `Get-StartApps` in PowerShell.
 - In JSON, write every `\` as `\\`.
