@@ -19,7 +19,9 @@ pub struct Letter {
 
 impl Letter {
     /// (opacity, width factor), or None once it is gone.
-    pub fn state(&self, now: Instant) -> Option<(f32, f32)> {
+    /// `held` keeps the whole line solid while the user is still typing.
+    pub fn state(&self, now: Instant, held: bool) -> Option<(f32, f32)> {
+        if held { return Some((1.0, 1.0)); }
         let t = (now.duration_since(self.born).as_secs_f32() - self.delay) / self.dur;
         if t <= 0.0 { return Some((1.0, 1.0)); }
         if t >= 1.0 { return None; }
@@ -34,6 +36,8 @@ impl Letter {
 #[derive(Default)]
 pub struct Line {
     pub letters: Vec<Letter>,
+    /// While held, nothing fades or disappears: the user is still typing.
+    pub held: bool,
 }
 
 impl Line {
@@ -43,9 +47,24 @@ impl Line {
             self.letters.push(Letter { ch, born: now, delay: stay, dur: FADE_TIME, keyword: false });
         }
     }
+    pub fn hold(&mut self) { self.held = true; }
+    /// Starts the normal fade after the typing session ends.
+    pub fn release(&mut self, stay: f32) {
+        if !self.held { return; }
+        self.held = false;
+        let now = Instant::now();
+        for l in &mut self.letters { l.born = now; l.delay = stay; l.dur = FADE_TIME; }
+    }
+    /// Throws away old fading letters when a fresh typing session starts.
+    pub fn discard(&mut self) {
+        self.letters.clear();
+        self.held = false;
+    }
     pub fn backspace(&mut self) { self.letters.pop(); }
     pub fn clear(&mut self) {
-        for l in &mut self.letters { l.delay = 0.0; l.dur = CLEAR_TIME; }
+        self.held = false;
+        let now = Instant::now();
+        for l in &mut self.letters { l.born = now; l.delay = 0.0; l.dur = CLEAR_TIME; l.keyword = false; }
     }
     /// Colours the last `n` letters (a recognised keyword).
     pub fn mark_keyword(&mut self, n: usize) {
@@ -54,7 +73,8 @@ impl Line {
     }
     /// Drops finished letters; true while something is still animating.
     pub fn tick(&mut self, now: Instant) -> bool {
-        self.letters.retain(|l| l.state(now).is_some());
+        if self.held { return false; }
+        self.letters.retain(|l| l.state(now, false).is_some());
         !self.letters.is_empty()
     }
 }
@@ -104,5 +124,20 @@ mod tests {
         assert!((ease_in(1.0) - 1.0).abs() < 1e-4);
         // known value of cubic-bezier(.42,0,1,1) at x=0.5
         assert!((ease_in(0.5) - 0.3153).abs() < 0.01, "{}", ease_in(0.5));
+    }
+
+    #[test]
+    fn held_line_stays_while_typing() {
+        let mut line = Line::default();
+        line.push("long app name", 0.01);
+        line.hold();
+        let later = Instant::now() + std::time::Duration::from_secs(100);
+        assert!(!line.tick(later));
+        assert_eq!(line.letters.len(), 13);
+        assert_eq!(line.letters[0].state(later, true), Some((1.0, 1.0)));
+
+        line.release(0.01);
+        assert!(!line.tick(later + std::time::Duration::from_secs(2)));
+        assert!(line.letters.is_empty());
     }
 }

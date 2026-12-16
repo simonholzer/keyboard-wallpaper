@@ -1,0 +1,95 @@
+name: Linux build
+
+on:
+  push:
+    paths: ["linux/**", "src/autocomplete.rs", "src/layout.rs", "src/text.rs", ".github/workflows/linux.yml"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    # the oldest supported Ubuntu: the program then also runs on newer systems
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev libgtk-layer-shell-dev xvfb openbox xdotool imagemagick fonts-dejavu-core
+          rustup update stable
+
+      - name: Test
+        working-directory: linux
+        run: cargo test
+
+      - name: Build
+        working-directory: linux
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=cargo --remap-path-prefix=$GITHUB_WORKSPACE=keyboard-wallpaper"
+          cargo build --release
+          ls -l target/release/keyboard-wallpaper
+          ldd target/release/keyboard-wallpaper | grep -E "gtk|layer" || true
+
+      - name: Self-test
+        run: linux/target/release/keyboard-wallpaper --selftest
+
+      - name: Render screenshots
+        run: |
+          B=linux/target/release/keyboard-wallpaper
+          mkdir -p shots
+          for s in idle typing keyword; do $B --screenshot "shots/linux-$s.png" "$s" iso 1600 1000; done
+          $B --screenshot shots/linux-ansi.png typing ansi 1600 1000
+
+      - name: Run it on a desktop (X11) and type on it
+        run: |
+          B=$PWD/linux/target/release/keyboard-wallpaper
+          export DISPLAY=:99
+          Xvfb :99 -screen 0 1600x1000x24 &
+          sleep 2
+          openbox &
+          sleep 1
+          mkdir -p ~/.config/keyboard-wallpaper
+          $B &
+          sleep 3
+          # a keyword that leaves a mark we can check
+          python3 - <<'EOF'
+          import json, os
+          p = os.path.expanduser("~/.config/keyboard-wallpaper/keywords.json")
+          k = json.load(open(p))
+          k["proof"] = {"label": "Proof", "open": "touch /tmp/keyword-worked"}
+          json.dump(k, open(p, "w"), indent=2)
+          EOF
+          sleep 2
+          W=$(xdotool search --name "Keyboard Wallpaper" | head -1)
+          echo "window: $W"
+          xprop -id "$W" _NET_WM_WINDOW_TYPE || true
+          xdotool windowactivate --sync "$W" || xdotool windowfocus --sync "$W" || true
+          sleep 0.5
+          xdotool type --delay 120 "hello"
+          sleep 0.3
+          import -window root shots/live-typing.png
+          sleep 2
+          xdotool type --delay 120 "proof"
+          sleep 0.4
+          import -window root shots/live-keyword.png
+          sleep 2
+          cat ~/.config/keyboard-wallpaper/log.txt
+          test -f /tmp/keyword-worked && echo "KEYWORD OK" || (echo "keyword did not run"; exit 1)
+          kill %3 || true
+
+      - name: Package
+        run: |
+          mkdir -p dist/keyboard-wallpaper-linux
+          cp linux/target/release/keyboard-wallpaper LICENSE dist/keyboard-wallpaper-linux/
+          tar -C dist -czf dist/keyboard-wallpaper-linux-x86_64.tar.gz keyboard-wallpaper-linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Keyboard-Wallpaper-linux
+          path: dist/keyboard-wallpaper-linux-x86_64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-screenshots
+          path: shots

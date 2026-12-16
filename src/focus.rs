@@ -46,6 +46,15 @@ fn key(vk: u16, up: bool) -> INPUT {
     }
 }
 
+/// The Windows key `vk` was pressed and released on its own and we held back
+/// the release: let it go with a "mask" key in between (so Start doesn't open,
+/// the same trick AutoHotkey uses), then press Win+D to show the desktop.
+pub fn win_key_to_desktop(vk: u16) {
+    let seq = [key(0xE8, false), key(0xE8, true), key(vk, true),
+               key(0x5B, false), key(0x44, false), key(0x44, true), key(0x5B, true)];
+    unsafe { SendInput(&seq, std::mem::size_of::<INPUT>() as i32); }
+}
+
 /// Some(true) once `hwnd` is the foreground window, Some(false) if that failed,
 /// None if the window isn't shown yet (try again later).
 pub fn bring_to_front(hwnd: HWND) -> Option<bool> {

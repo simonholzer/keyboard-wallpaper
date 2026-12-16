@@ -49,29 +49,45 @@ final class Translator {
     }
 }
 
-/// Remembers what was typed on the desktop and finds keywords in it.
+/// Remembers what was typed on the desktop, finds manual keywords in it and
+/// feeds autocomplete. The state ends only on launch, clear, focus loss or
+/// after an idle pause.
 final class Matcher {
     private var typed: [(Character, UInt16)] = []
     private var last: Double?
+    private let maxInput = 80
 
-    func reset() { typed.removeAll() }
+    var isEmpty: Bool { typed.isEmpty }
+    var count: Int { typed.count }
+    var codes: [UInt16] { typed.map { $0.1 } }
+    var text: String { String(typed.map { $0.0 }) }
+
+    func reset() {
+        typed.removeAll()
+        last = nil
+    }
+
+    /// True after `idle` without a key press.
+    func expired(now: Double, idle: Double) -> Bool {
+        guard let last else { return false }
+        return now - last > idle
+    }
 
     func feed(_ t: Typed, code: UInt16, keywords: [Keyword], now: Double) -> (Keyword, [UInt16])? {
-        if let l = last, now - l > 5 { typed.removeAll() }
-        last = now
         switch t {
         case .text(let s): for c in s.lowercased() { typed.append((c, code)) }
         case .backspace: if !typed.isEmpty { typed.removeLast() }
         case .clear: typed.removeAll()
         }
-        if typed.count > 40 { typed.removeFirst(typed.count - 40) }
+        if typed.count > maxInput { typed.removeFirst(typed.count - maxInput) }
+        last = typed.isEmpty ? nil : now
         for kw in keywords {
             let n = kw.word.count
             guard typed.count >= n else { continue }
             let tail = typed.suffix(n)
             if tail.map({ $0.0 }) == kw.word {
                 let codes = tail.map { $0.1 }
-                typed.removeAll()
+                reset()
                 return (kw, codes)
             }
         }
@@ -80,13 +96,48 @@ final class Matcher {
 }
 
 /// macOS has no "desktop window has the focus" flag. The desktop counts as
-/// focused after a click on an empty desktop spot, until another app comes to
-/// the front, a Finder window is clicked or a Command shortcut is used.
+/// focused
+/// - after a click on an empty desktop spot (until another app comes to the
+///   front, a Finder window is clicked or a Command shortcut is used), or
+/// - when Finder is in front and none of its windows is on screen, or
+/// - when no app window is on screen at all (everything closed or minimized) -
+///   whatever app is in front then has nothing to type into.
+/// Never while Spotlight is open.
 final class DesktopFocus {
     var clicked = false
 
     var active: Bool {
-        clicked && NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+        let shown = DesktopFocus.shownWindows()
+        // the Spotlight search panel (not its small menu bar icon)
+        if shown.contains(where: { $0.owner == "Spotlight" && $0.layer > 0 && $0.width > 200 && $0.height > 40 }) { return false }
+        let front = NSWorkspace.shared.frontmostApplication
+        let anyAppWindow = shown.contains { $0.layer == 0 }
+        if front?.bundleIdentifier == "com.apple.finder" {
+            return clicked || !shown.contains { $0.layer == 0 && $0.pid == front?.processIdentifier }
+        }
+        guard let front else { return !anyAppWindow }
+        // its panels (layer 1-19) could take typing; menu bar items and the like (20+) can't
+        return !anyAppWindow && !shown.contains { $0.pid == front.processIdentifier && $0.layer < 20 }
+    }
+
+    struct Shown { let pid: pid_t; let layer: Int; let owner: String; let width: CGFloat; let height: CGFloat }
+
+    /// Windows on screen (not minimized, not hidden), without the desktop
+    /// picture/icons and without our own.
+    static func shownWindows() -> [Shown] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let me = ProcessInfo.processInfo.processIdentifier
+        return list.compactMap { w in
+            let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard pid != me, layer >= 0 else { return nil }
+            if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a == 0 { return nil }
+            guard let b = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b), r.width > 2, r.height > 2 else { return nil }
+            return Shown(pid: pid, layer: layer, owner: w[kCGWindowOwnerName as String] as? String ?? "", width: r.width, height: r.height)
+        }
     }
 
     func appActivated(_ app: NSRunningApplication?) {

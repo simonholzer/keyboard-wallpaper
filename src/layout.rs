@@ -73,6 +73,7 @@ pub fn keys(kind: Kind) -> Vec<Key> {
 }
 
 /// "auto": US English keyboard layout -> ANSI drawing, everything else -> ISO.
+#[cfg(windows)]
 pub fn detect() -> Kind {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
     let hkl = unsafe { GetKeyboardLayout(0) };

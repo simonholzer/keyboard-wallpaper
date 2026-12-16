@@ -89,10 +89,26 @@ impl Renderer {
         Some(g)
     }
 
+    /// Shrinks the font until `samples` fit into `max_w`, so a long app name
+    /// stays complete and readable while the user is still typing it.
+    fn fitted_format(&mut self, family: &str, base_size: f32, height: f32, max_w: f32,
+                     samples: &[&[char]]) -> Option<(IDWriteTextFormat, f32)> {
+        let mut size = base_size.max(1.0);
+        let mut fmt = self.text_format(family, size)?;
+        let widest = samples.iter().map(|chars| {
+            chars.iter().map(|&ch| self.glyph(ch, &fmt, height, 0.06 * size).map_or(0.0, |g| g.1)).sum::<f32>()
+        }).fold(0.0f32, f32::max);
+        if widest > max_w && widest > 0.0 {
+            size = (size * max_w / widest * 0.99).max(0.5);
+            fmt = self.text_format(family, size)?;
+        }
+        Some((fmt, 0.06 * size))
+    }
+
     /// Draws one frame. `full` is the whole target, `area` the monitor the
     /// keyboard sits on. Returns true while something is still animating.
     pub fn draw(&mut self, rt: &ID2D1RenderTarget, s: &Settings, keys: &[Key], vis: &[KeyVis],
-                line: &mut Line, area: Area, now: Instant) -> bool {
+                line: &mut Line, suggestion: Option<&str>, area: Area, now: Instant) -> bool {
         let mut busy = false;
         unsafe {
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -102,7 +118,8 @@ impl Renderer {
             // geometry - same formulas as rebuild() in index.html
             let line_h = 1.1 * s.text_size;
             let gap = 0.5;
-            let extra = if s.text_bar { line_h + gap } else { 0.0 };
+            // two rows: the suggested app on top, the typed text below it
+            let extra = if s.text_bar { 2.0 * (line_h + gap) } else { 0.0 };
             let u = (area.w * s.scale / BOARD_W).min(area.h * 0.85 / (BOARD_H + extra));
             let ox = area.x + (area.w - BOARD_W * u) / 2.0;
             let oy = area.y + area.h * s.pos_y - (BOARD_H + extra) * u / 2.0 + extra * u;
@@ -133,24 +150,21 @@ impl Renderer {
                 self.key_shape(rt, k, u, ox, oy, &brush, stroke, false);
             }
 
-            // typed text, centred above the keyboard
+            // suggested app name (top row) and typed text (bottom row)
+            busy |= line.tick(now);
             if s.text_bar && !line.letters.is_empty() {
-                busy |= line.tick(now);
-                let font_size = 0.8 * s.text_size * u;
-                let top = oy - (line_h + gap) * u;
+                let suggestion = suggestion.filter(|s| !s.is_empty());
+                let base_size = 0.8 * s.text_size * u;
+                let max_w = BOARD_W * u * 0.95;
+                let typed_top = oy - (line_h + gap) * u;
                 let height = line_h * u;
-                if let Some(fmt) = self.text_format(&s.font, font_size) {
-                    let spacing = 0.06 * font_size;
-                    // longer than the keyboard: drop the oldest letters
-                    loop {
-                        let total: f32 = line.letters.iter()
-                            .map(|l| self.glyph(l.ch, &fmt, height, spacing).map_or(0.0, |g| g.1))
-                            .sum();
-                        if total <= BOARD_W * u * 0.95 || line.letters.is_empty() { break; }
-                        line.letters.remove(0);
-                    }
+                let typed_chars: Vec<char> = line.letters.iter().map(|l| l.ch).collect();
+                let sugg_chars: Vec<char> = suggestion.unwrap_or("").chars().collect();
+                let mut samples: Vec<&[char]> = vec![&typed_chars];
+                if !sugg_chars.is_empty() { samples.push(&sugg_chars); }
+                if let Some((fmt, spacing)) = self.fitted_format(&s.font, base_size, height, max_w, &samples) {
                     let parts: Vec<(char, f32, f32, bool)> = line.letters.iter().filter_map(|l| {
-                        let (op, wf) = l.state(now)?;
+                        let (op, wf) = l.state(now, line.held)?;
                         Some((l.ch, op, wf, l.keyword))
                     }).collect();
                     let widths: Vec<f32> = parts.iter()
@@ -162,13 +176,34 @@ impl Renderer {
                             if p.1 > 0.0 && *w > 0.0 {
                                 let (c, a) = if p.3 { (s.kw_color, 0.95) } else { (s.accent, 0.9) };
                                 brush.SetColor(&rgba(c, a * p.1));
-                                rt.PushAxisAlignedClip(&D2D_RECT_F { left: x, top, right: x + w, bottom: top + height },
+                                rt.PushAxisAlignedClip(&D2D_RECT_F { left: x, top: typed_top, right: x + w, bottom: typed_top + height },
                                                        D2D1_ANTIALIAS_MODE_ALIASED);
-                                rt.DrawTextLayout(Vector2 { x: x, y: top }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                                rt.DrawTextLayout(Vector2 { x, y: typed_top }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                                 rt.PopAxisAlignedClip();
                             }
                         }
                         x += w;
+                    }
+                    // The proposed app stays above the typed text for the
+                    // whole typing session, even when the name is long.
+                    if !sugg_chars.is_empty() {
+                        let sugg_top = typed_top - (line_h + gap) * u;
+                        let sw: Vec<f32> = sugg_chars.iter()
+                            .map(|&ch| self.glyph(ch, &fmt, height, spacing).map_or(0.0, |g| g.1))
+                            .collect();
+                        let mut x = ox + (BOARD_W * u - sw.iter().sum::<f32>()) / 2.0;
+                        brush.SetColor(&rgba(s.kw_color, 0.92));
+                        for (&ch, w) in sugg_chars.iter().zip(&sw) {
+                            if let Some((layout, _)) = self.glyph(ch, &fmt, height, spacing) {
+                                if *w > 0.0 {
+                                    rt.PushAxisAlignedClip(&D2D_RECT_F { left: x, top: sugg_top, right: x + w, bottom: sugg_top + height },
+                                                           D2D1_ANTIALIAS_MODE_ALIASED);
+                                    rt.DrawTextLayout(Vector2 { x, y: sugg_top }, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                                    rt.PopAxisAlignedClip();
+                                }
+                            }
+                            x += w;
+                        }
                     }
                 }
             }
@@ -235,7 +270,7 @@ pub fn rgba(c: Color, a: f32) -> D2D1_COLOR_F {
 
 /// Renders one still image to a PNG (used for the README screenshots).
 pub fn render_png(path: &str, width: u32, height: u32, s: &Settings, keys: &[Key], vis: &[KeyVis],
-                  line: &mut Line, now: Instant) -> windows::core::Result<()> {
+                  line: &mut Line, suggestion: Option<&str>, now: Instant) -> windows::core::Result<()> {
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::Graphics::Imaging::*;
     use windows::Win32::System::Com::*;
@@ -251,7 +286,7 @@ pub fn render_png(path: &str, width: u32, height: u32, s: &Settings, keys: &[Key
         let rt = r.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
         rt.BeginDraw();
         let area = Area { x: 0.0, y: 0.0, w: width as f32, h: height as f32 };
-        r.draw(&rt, s, keys, vis, line, area, now);
+        r.draw(&rt, s, keys, vis, line, suggestion, area, now);
         rt.EndDraw(None, None)?;
 
         let stream = wic.CreateStream()?;

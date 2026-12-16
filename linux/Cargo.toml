@@ -1,0 +1,28 @@
+[package]
+name = "keyboard-wallpaper-linux"
+version = "0.2.0"
+edition = "2024"
+description = "A live desktop wallpaper that shows a keyboard outline and lights up the keys you press (Linux)"
+license = "MIT"
+
+[[bin]]
+name = "keyboard-wallpaper"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gtk = "0.18"
+gtk-layer-shell = { version = "0.8", features = ["v0_6"] }
+pangocairo = "0.18"
+cairo-rs = { version = "0.18", features = ["png"] }
+evdev = "0.12"
+ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

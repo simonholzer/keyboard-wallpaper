@@ -28,12 +28,52 @@ pub fn key_code(vk: u32, sc: u32, extended: bool) -> u32 {
 }
 
 /// True when the desktop (not an app window) has the keyboard focus.
+/// That is the desktop window itself, or - when nothing but the desktop can be
+/// seen - the taskbar, nothing at all, or a hidden/minimized window (which is
+/// where Windows often leaves the focus after the last window closes or is
+/// minimized).
 pub fn on_desktop() -> bool {
     unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() { return false; }
-        matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW")
+        let h = GetForegroundWindow();
+        if !h.0.is_null() && matches!(class_name(h).as_str(), "Progman" | "WorkerW") { return true; }
+        let stray = h.0.is_null()
+            || matches!(class_name(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+            || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || cloaked(h);
+        stray && !app_window_visible()
     }
+}
+
+fn cloaked(h: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    let mut v = 0u32;
+    unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut u32 as *mut _, 4).is_ok() && v != 0 }
+}
+
+/// Is any normal app window shown (not minimized, not on another virtual desktop)?
+fn app_window_visible() -> bool {
+    unsafe extern "system" fn check(h: HWND, found: windows::Win32::Foundation::LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let skip_ex = WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
+            let mut r = windows::Win32::Foundation::RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && ex & skip_ex == 0
+                && r.right - r.left > 1 && r.bottom - r.top > 1 && !cloaked(h)
+                && !matches!(class_name(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+            {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != std::process::id() {
+                    *(found.0 as *mut bool) = true;
+                    return windows::core::BOOL(0);
+                }
+            }
+        }
+        windows::core::BOOL(1)
+    }
+    let mut found = false;
+    unsafe { let _ = EnumWindows(Some(check), windows::Win32::Foundation::LPARAM(&mut found as *mut bool as isize)); }
+    found
 }
 
 pub fn class_name(hwnd: HWND) -> String {
@@ -131,7 +171,11 @@ fn compose(base: char, mark: char) -> Option<char> {
     match (it.next(), it.next()) { (Some(c), None) => Some(c), _ => None }
 }
 
-/// Remembers what was typed on the desktop and finds keywords in it.
+const MAX_INPUT: usize = 80;
+
+/// Remembers what was typed on the desktop, finds manual keywords in it and
+/// feeds autocomplete. The state ends only on launch, clear, focus loss or
+/// after an idle pause.
 #[derive(Default)]
 pub struct Matcher {
     typed: Vec<(char, u32)>, // (lower-case char, key code)
@@ -141,23 +185,30 @@ pub struct Matcher {
 pub struct Hit { pub keyword: Keyword, pub codes: Vec<u32> }
 
 impl Matcher {
-    pub fn reset(&mut self) { self.typed.clear(); }
+    pub fn reset(&mut self) { self.typed.clear(); self.last = None; }
+    pub fn is_empty(&self) -> bool { self.typed.is_empty() }
+    pub fn len(&self) -> usize { self.typed.len() }
+    pub fn codes(&self) -> Vec<u32> { self.typed.iter().map(|p| p.1).collect() }
+    pub fn text(&self) -> String { self.typed.iter().map(|p| p.0).collect() }
+
+    /// True after `idle` without a key press.
+    pub fn expired(&self, now: Instant, idle: Duration) -> bool {
+        self.last.is_some_and(|last| now.saturating_duration_since(last) > idle)
+    }
 
     pub fn feed(&mut self, t: &Typed, code: u32, keywords: &[Keyword]) -> Option<Hit> {
-        let now = Instant::now();
-        if self.last.is_some_and(|l| now - l > Duration::from_secs(5)) { self.typed.clear(); }
-        self.last = Some(now);
         match t {
             Typed::Text(s) => for c in s.chars().flat_map(char::to_lowercase) { self.typed.push((c, code)) },
             Typed::Backspace => { self.typed.pop(); }
-            Typed::Clear => self.typed.clear(),
+            Typed::Clear => { self.typed.clear(); }
         }
-        if self.typed.len() > 40 { self.typed.drain(..self.typed.len() - 40); }
+        if self.typed.len() > MAX_INPUT { self.typed.drain(..self.typed.len() - MAX_INPUT); }
+        self.last = if self.typed.is_empty() { None } else { Some(Instant::now()) };
         for kw in keywords {
             let n = kw.word.len();
             if self.typed.len() >= n && self.typed[self.typed.len() - n..].iter().map(|p| p.0).eq(kw.word.iter().copied()) {
                 let codes = self.typed[self.typed.len() - n..].iter().map(|p| p.1).collect();
-                self.typed.clear();
+                self.reset();
                 return Some(Hit { keyword: kw.clone(), codes });
             }
         }

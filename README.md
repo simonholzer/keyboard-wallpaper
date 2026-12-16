@@ -1,10 +1,10 @@
 # Keyboard Wallpaper
 
-A live desktop wallpaper for **Windows 10/11** and **macOS 13+**. A clean keyboard outline sits on your desktop, keys light up as you press them, what you type on the desktop floats above it and fades away, and typing a keyword like `chrome` opens that app.
+A live desktop wallpaper for **Windows 10/11**, **macOS 13+** and **Linux**. A clean keyboard outline sits on your desktop, keys light up as you press them, what you type on the desktop floats above it and fades away, and typing a keyword like `chrome` opens that app.
 
-One small program. No browser engine, no Wallpaper Engine, no installer. It uses about 60 MB of memory and no CPU while you don't type.
+One small program. No browser engine, no Wallpaper Engine, no admin rights needed. It uses about 60 MB of memory and no CPU while you don't type.
 
-> **Mac users:** jump to [macOS](#macos). Everything else below describes the Windows version.
+> **Mac users:** jump to [macOS](#macos). **Linux users:** jump to [Linux](#linux). Everything else below describes the Windows version.
 
 ![Idle](docs/idle.png)
 
@@ -15,20 +15,26 @@ One small program. No browser engine, no Wallpaper Engine, no installer. It uses
 ## Features
 
 - **Keys light up** when you press them, anywhere in Windows, and fade out softly.
-- **Typed text** floats above the keyboard and fades letter by letter, so there's never much on screen. It only appears while the desktop itself has the focus, never while you type in an app.
+- **Typed text** floats above the keyboard and fades letter by letter, so there's never much on screen. It only appears while you're on the desktop (the desktop has the focus, or nothing but the desktop is on screen), never while you type in an app.
+- **Installed apps**: the background app checks the Start menu's app list every few seconds. New apps are picked up automatically, without a restart or a `keywords.json` entry.
+- **Autocomplete**: type part of an app name on the desktop and the full name appears above the typed text. Matching ignores case, spaces and punctuation, so `vis` or `visual st` proposes *Visual Studio Code*, and `chr` proposes *Google Chrome*. Press `Tab` or `Enter` to open it.
+- **Suggestions stay while you type**: the typed text and the proposed app stay on screen for the whole typing session, including long names and spaces. They only clear after you stop typing.
 - **Keywords**: type `chrome`, `notes`, `files`, ... on the desktop and that app opens and comes to the front, even if it was already running or minimized. The word and its keys flash green. You can add your own.
 - **European (ISO) and US (ANSI) layouts**, picked from your keyboard language.
 - **Sits behind your desktop icons** like a normal wallpaper and works with multiple monitors and display scaling.
 - **Pauses itself** while a game or video runs in full screen.
+- **Windows key shows the desktop** (optional): press it on its own and your windows get out of the way, so you can type a keyword right away. Press it again to get them back.
 - Changes to the settings apply as soon as you save the file.
 
 ## Install
 
 1. Download `keyboard-wallpaper.exe` from the [latest release](../../releases/latest).
-2. Put it somewhere it can stay, for example `C:\Program Files\Keyboard Wallpaper\` or `%LOCALAPPDATA%\Programs\Keyboard Wallpaper\`.
-3. Double-click it. The keyboard appears on your desktop and a small keyboard icon appears in the tray (bottom right, maybe under the `^` arrow).
+2. Double-click it. The keyboard appears on your desktop and a small keyboard icon appears in the tray (bottom right, maybe under the `^` arrow).
+3. Right-click the tray icon → **Install on this PC**. That copies the program to `%LOCALAPPDATA%\Programs\Keyboard Wallpaper`, adds it to the Start menu and to Settings → Apps, makes it start with Windows, and removes the downloaded file. No admin rights needed.
 
 Windows SmartScreen may warn you because the program isn't signed. Click **More info → Run anyway**, or build it yourself (see below).
+
+**Updating:** download the new `keyboard-wallpaper.exe` and double-click it. It asks whether to replace the installed version and does the rest.
 
 ## Tray menu
 
@@ -41,6 +47,8 @@ Right-click the tray icon:
 | Keywords… | Opens `keywords.json` in Notepad |
 | Open settings folder | Opens `%APPDATA%\Keyboard Wallpaper` |
 | Start with Windows | Starts the wallpaper when you log in (tick or untick) |
+| Install on this PC | Shown while it runs from somewhere else (e.g. Downloads): installs it, see above |
+| Uninstall… | Shown once installed: removes the program, its Start menu entry and autostart (your settings stay) |
 | Quit | Closes it and puts your normal wallpaper back |
 
 ## Settings
@@ -56,15 +64,30 @@ Right-click the tray icon:
 | `background` | `#101012` | Background colour |
 | `keyFadeMs` | `300` | How long a key glows after you let go, in milliseconds |
 | `showText` | `true` | Show typed text above the keyboard |
-| `textSeconds` | `1.2` | How long a letter stays before it fades |
+| `textSeconds` | `1.2` | How long typed text stays after the idle pause ends, before it fades |
 | `textSize` | `100` | Text size in percent |
 | `font` | `OCR A Extended` | Any installed font, e.g. `Bahnschrift`, `Cascadia Mono`, `Consolas` |
 | `size` | `60` | Keyboard width in percent of the screen |
 | `verticalPosition` | `50` | 0 = top, 100 = bottom |
 | `layout` | `auto` | `auto`, `iso` (European, tall Enter) or `ansi` (US) |
 | `pauseInFullscreen` | `true` | Stop drawing while a full-screen app runs |
+| `winKeyShowsDesktop` | `false` | `true`: pressing the Windows key on its own shows the desktop (like `Win + D`) instead of opening Start; press it again to get your windows back. Shortcuts like `Win + E` still work, and Start still opens with a click or `Ctrl + Esc` |
 
 If a value is wrong (e.g. a missing comma), the last working settings stay in use and the reason is written to `log.txt` in the same folder.
+
+## Installed apps and autocomplete
+
+The background app scans the Windows Start menu's **All apps** list (classic programs and Store apps) at launch and every 4 seconds. Apps installed while it runs appear automatically. `log.txt` shows the number of detected apps and logs `new app detected: …` when an app is added.
+
+When you're on the desktop, type any part of an app's name:
+
+- `vis` or `visual st` proposes *Visual Studio Code*.
+- `chr` proposes *Google Chrome*; `edge` proposes *Microsoft Edge*.
+- Spaces, punctuation and case are ignored for matching. Text before the app name is ignored too, so `open vis` works.
+
+The proposed app name appears in green above the typed text. It stays there as long as you keep typing, even for long names, and only clears after a 5-second idle pause. Press `Tab` or `Enter` to open the proposed app. The space bar continues typing a multi-word name. `Esc` clears the text.
+
+Entries in `keywords.json` still open as soon as their keyword is typed. They also appear in autocomplete while you type their prefix.
 
 ## Keywords
 
@@ -85,10 +108,14 @@ If a value is wrong (e.g. a missing comma), the last working settings stay in us
 - `open` can be a program (`C:\\...\\app.exe`), a file, a folder, a web link, or a Store/Start-menu app as `shell:AppsFolder\\<AppID>`.
 - To find an app's ID, run `Get-StartApps` in PowerShell.
 - In JSON, write every `\` as `\\`.
-- Keywords only work while the desktop has the focus: click an empty spot on the desktop or press `Win + D` first. Typing the same word in an app does nothing.
+- Keywords only work on the desktop: click an empty spot on the desktop or press `Win + D` first (or the Windows key, with `winKeyShowsDesktop`). If all windows are closed or minimized, you can type right away, even when the taskbar has the focus. Typing the same word in an app does nothing.
 - A pause of 5 seconds, `Esc` or clicking elsewhere starts the word over. Backspace works.
 
 ## Remove it
+
+If you installed it: tray icon → **Uninstall…**, or Settings → Apps → Installed apps → *Keyboard Wallpaper* → Uninstall. Your normal wallpaper comes back. Delete the folder `%APPDATA%\Keyboard Wallpaper` too if you don't want to keep your settings.
+
+If you didn't install it:
 
 1. Tray icon → untick **Start with Windows** (or Settings → Apps → Startup → turn off *KeyboardWallpaper*).
 2. Tray icon → **Quit**. Your normal wallpaper comes back.
@@ -112,10 +139,10 @@ The program has to see your keystrokes to light up the keys, so here is exactly 
 
 - Keystrokes are used only to draw the wallpaper and to recognise keywords. They are never saved, logged or sent anywhere. The program makes no network connections at all.
 - Text and keywords are only processed while the desktop has the focus. In apps (browsers, chats, password fields) only the key *positions* light up, no characters are read.
-- The typed text on screen is gone after about two seconds and is not stored.
-- `log.txt` contains only start/stop messages, settings errors and which keyword opened which app.
-- The keys are always passed on to Windows unchanged. Nothing is blocked or changed.
-- The source code is all here, about 1,700 lines of Rust: [`src/`](src).
+- The typed text on screen goes away a few seconds after you stop typing and is not stored.
+- `log.txt` contains only start/stop messages, settings errors, which keyword or app opened, and the app names detected or removed during automatic app discovery.
+- The keys are passed on to Windows unchanged. The one exception is optional: with `winKeyShowsDesktop`, a lone Windows key press is turned into `Win + D`.
+- The source code is all here, about 2,000 lines of Rust: [`src/`](src).
 
 Some games' anti-cheat systems dislike programs that watch the keyboard. With `pauseInFullscreen` the wallpaper stops drawing during full-screen games, but the keyboard hook stays active. If a game complains, quit the wallpaper while you play.
 
@@ -124,7 +151,8 @@ Some games' anti-cheat systems dislike programs that watch the keyboard. With `p
 | Problem | Fix |
 |---|---|
 | Nothing appears | Look at `%APPDATA%\Keyboard Wallpaper\log.txt`. If it says "could not find the desktop window", restart Explorer (Task Manager → Windows Explorer → Restart). The wallpaper re-attaches by itself. |
-| Typed text doesn't show | Click an empty spot on the desktop first. Text only shows while the desktop has the focus. |
+| Typed text doesn't show | Click an empty spot on the desktop first. Text only shows while you're on the desktop. |
+| The Windows key opens Start | Set `"winKeyShowsDesktop": true` in `settings.json`. |
 | A keyword doesn't open anything | Check `open` in `keywords.json` (`\\` instead of `\`, correct app ID from `Get-StartApps`) and look at `log.txt`. |
 | Wrong layout (Enter key shape) | Set `"layout": "iso"` or `"ansi"` in `settings.json`. |
 | A different font is used | The font isn't installed. `OCR A Extended` comes with Microsoft Office; use e.g. `Bahnschrift` or `Consolas` otherwise. |
@@ -199,7 +227,15 @@ Keywords on the Mac look like this:
 
 `open` can be an app name as it appears in Applications, a bundle ID, a file or folder, or a link.
 
-**When does the desktop "have the focus"?** macOS has no single desktop window, so the app counts the desktop as focused after you **click an empty spot of the desktop**. It stays that way until you switch to another app, click a Finder window or use a ⌘ shortcut.
+The Mac version also discovers installed apps automatically: it scans `/Applications`, `/System/Applications` and `~/Applications` (plus their `Utilities` folders) at launch and every 4 seconds. Type part of an app name while you're on the desktop and its full name appears above the typed text. It stays while you keep typing; press `Tab` or `Return` to open it.
+
+**When can you type on the desktop?** macOS has no single desktop window, so the app counts you as being on the desktop when
+
+- you **click an empty spot of the desktop** (until you switch to another app, click a Finder window or use a ⌘ shortcut), or
+- Finder is in front and none of its windows is open, or
+- no app window is on screen at all (all closed or minimized).
+
+It never counts while Spotlight is open.
 
 ### Remove it
 
@@ -222,6 +258,90 @@ mac/build-app.sh
 ```
 
 The app is then in `mac/build/`. GitHub Actions builds it on every change to `mac/` ([workflow](.github/workflows/mac.yml)).
+
+## Linux
+
+![Linux version](docs/linux-keyword.png)
+
+The Linux version lives in [`linux/`](linux). It is written in Rust with GTK 3, looks the same and reads the same settings as the Windows version.
+
+> The Linux version is new. It is built and tested on every change on GitHub's Ubuntu machines (X11), but not on many real desktops yet. If something doesn't work, please [open an issue](../../issues) with your desktop (GNOME, KDE, ...), X11 or Wayland, and `log.txt`.
+
+**Where it works**
+
+| Desktop | How |
+|---|---|
+| KDE Plasma, Sway, Hyprland, other Wayland compositors with *wlr-layer-shell* | As a background layer, behind everything |
+| X11 desktops (Xfce, Cinnamon, MATE, i3, KDE/GNOME on X11, ...) | As a window of the "desktop" type |
+| GNOME on Wayland | Restarts itself on XWayland as a "desktop" window |
+
+It replaces your wallpaper and desktop icons while it runs. If your desktop draws its own icons (Nautilus/DING, Nemo, xfdesktop, ...), the two may fight over the desktop. Turn the desktop icons off if the keyboard doesn't show.
+
+### Install
+
+1. Install the small *gtk-layer-shell* library if you don't have it (GTK 3 itself is on every common desktop):
+   - Ubuntu / Debian / Mint: `sudo apt install libgtk-layer-shell0`
+   - Fedora: `sudo dnf install gtk-layer-shell`
+   - Arch: `sudo pacman -S gtk-layer-shell`
+2. Download `keyboard-wallpaper-linux-x86_64.tar.gz` from the [latest release](../../releases/latest) and unpack it.
+3. Run `./keyboard-wallpaper` from the unpacked folder.
+4. Tray icon → **Install on this PC**. That copies it to `~/.local/bin`, adds it to your app menu and to autostart, and removes the downloaded file.
+
+The program is built on Ubuntu 22.04 and needs glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+, current Arch).
+
+**Keys light up while you type in other apps** only if the program may read the keyboards. Add yourself to the `input` group once, then log out and in again:
+
+```bash
+sudo usermod -aG input $USER
+```
+
+Without it, keys only light up while the desktop has the focus. That is also what `log.txt` tells you.
+
+**Tray icon:** KDE, Xfce, Cinnamon and Ubuntu show it right away. On plain GNOME, install the *AppIndicator and KStatusNotifierItem Support* extension. Without a tray icon, edit the files directly (see below) and stop it with `pkill keyboard-wallpaper`.
+
+### Tray menu
+
+The same as on Windows: Pause, Settings…, Keywords…, Open settings folder, Start at login, Install on this PC / Uninstall, Quit.
+
+### Settings and keywords
+
+The files are in `~/.config/keyboard-wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen` and `winKeyShowsDesktop`.
+
+Most Linux systems don't have *OCR A Extended*, so the app uses **DejaVu Sans Mono** (or another monospace font) instead. Set `"font"` to any installed font, e.g. `"Ubuntu Mono"` or `"Fira Code"`.
+
+**Click an empty spot of the desktop**, then type. Keywords look like this:
+
+```json
+{
+  "web":     { "label": "Browser",  "open": "https://start.duckduckgo.com" },
+  "files":   { "label": "Files",    "open": "~" },
+  "code":    { "label": "VS Code",  "open": "code.desktop" },
+  "discord": { "label": "Discord",  "open": "flatpak run com.discordapp.Discord" }
+}
+```
+
+`open` can be a link, a file or folder (`~/...` works), an app ID (the `.desktop` file name from `/usr/share/applications` or `~/.local/share/applications`) or any command.
+
+The Linux version also discovers installed apps automatically: it scans `~/.local/share/applications`, `/usr/share/applications`, `/usr/local/share/applications`, Flatpak and Snap exports at launch and every 4 seconds. Type part of an app name while the desktop has the focus and its full name appears above the typed text. It stays while you keep typing, even for long names, and only clears after a 5-second idle pause. Press `Tab` or `Return` to open it.
+
+### Remove it
+
+Tray icon → **Uninstall**. Or by hand: `pkill keyboard-wallpaper`, then delete `~/.local/bin/keyboard-wallpaper`, `~/.config/autostart/keyboard-wallpaper.desktop`, `~/.local/share/applications/keyboard-wallpaper.desktop` and, for the settings, `~/.config/keyboard-wallpaper`.
+
+### Privacy on Linux
+
+The same rules as on Windows apply: no network connections, nothing typed is saved. The keyboard devices are only used to see *which key* moved. Characters and keywords come only from typing into the desktop window itself.
+
+### Build it yourself
+
+```bash
+sudo apt install build-essential libgtk-3-dev libgtk-layer-shell-dev   # Ubuntu/Debian
+git clone https://github.com/simonholzer/keyboard-wallpaper
+cd keyboard-wallpaper/linux
+cargo build --release
+```
+
+The program is then at `linux/target/release/keyboard-wallpaper`. GitHub Actions builds and tests it on every change ([workflow](.github/workflows/linux.yml)).
 
 ## License
 
