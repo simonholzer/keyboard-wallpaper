@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    branches: [freebuff/6d65764ec03113b76bfcddae]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: keyboard-wallpaper.exe
+            path: target/release/keyboard-wallpaper.exe
+          - os: macos-15
+            artifact: Keyboard-Wallpaper-mac.zip
+            path: mac/build/Keyboard-Wallpaper-mac.zip
+          - os: ubuntu-22.04
+            artifact: keyboard-wallpaper-linux-x86_64.tar.gz
+            path: dist/keyboard-wallpaper-linux-x86_64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        if: runner.os != 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgtk-3-dev libgtk-layer-shell-dev fonts-dejavu-core
+
+      - name: Build Windows
+        if: runner.os == 'Windows'
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Build macOS
+        if: runner.os == 'macOS'
+        run: |
+          mac/build-app.sh
+          "mac/build/Keyboard Wallpaper.app/Contents/MacOS/KeyboardWallpaper" --selftest
+
+      - name: Build Linux
+        if: runner.os == 'Linux'
+        run: |
+          cd linux
+          cargo test
+          cargo build --release
+          ./target/release/keyboard-wallpaper --selftest
+          cd ..
+          mkdir -p dist/keyboard-wallpaper-linux
+          cp linux/target/release/keyboard-wallpaper LICENSE dist/keyboard-wallpaper-linux/
+          tar -C dist -czf dist/keyboard-wallpaper-linux-x86_64.tar.gz keyboard-wallpaper-linux
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.path }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Read version
+        id: version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Keyboard Wallpaper ${{ steps.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            **New**
+
+            - Background app discovery and autocomplete on Windows, macOS and Linux. Suggestions stay visible while typing, including long app names.
+            - Custom font files: set `font` to a `.ttf`, `.otf` or `.ttc` path. Relative paths use the settings folder.
+            - Includes upstream Keyboard Wallpaper 0.2.0 changes: Linux app, tray install/uninstall and the Windows-key desktop option.
+
+            **Downloads**
+
+            - Windows 10/11: `keyboard-wallpaper.exe`
+            - macOS 13+: `Keyboard-Wallpaper-mac.zip`
+            - Linux x86_64: `keyboard-wallpaper-linux-x86_64.tar.gz`
+          files: assets/*
