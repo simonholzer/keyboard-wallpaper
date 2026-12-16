@@ -1,0 +1,529 @@
+#![windows_subsystem = "windows"]
+#![allow(unsafe_op_in_unsafe_fn)]
+//! Keyboard Wallpaper - a live desktop wallpaper that shows a keyboard outline,
+//! lights up the keys you press and shows what you type on the desktop.
+//! Typing a keyword on the desktop opens a program.
+
+mod config;
+mod desktop;
+mod gpu;
+mod input;
+mod layout;
+mod render;
+mod text;
+
+use config::{Keyword, Settings, Watched};
+use render::{Area, KeyVis, Renderer};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Instant;
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_LAUNCH: u32 = WM_APP + 2;
+const TIMER_ANIM: usize = 1;
+const TIMER_HOUSEKEEPING: usize = 2;
+const ID_PAUSE: usize = 1;
+const ID_SETTINGS: usize = 2;
+const ID_KEYWORDS: usize = 3;
+const ID_FOLDER: usize = 4;
+const ID_AUTOSTART: usize = 5;
+const ID_QUIT: usize = 6;
+
+struct App {
+    host: HWND,
+    wall: HWND,
+    placement: Option<desktop::Placement>,
+    gpu: Option<gpu::Gpu>,
+    dirty: bool,
+    renderer: Renderer,
+    settings: Settings,
+    settings_file: Watched,
+    keywords: Vec<Keyword>,
+    keywords_file: Watched,
+    layout_kind: layout::Kind,
+    keys: Vec<layout::Key>,
+    vis: Vec<KeyVis>,
+    index: HashMap<u32, usize>,
+    held: HashMap<u32, u32>, // key code -> vk, keys currently down
+    line: text::Line,
+    translator: input::Translator,
+    matcher: input::Matcher,
+    launches: Vec<Keyword>,
+    paused: bool,
+    busy: bool,
+    animating: bool,
+    taskbar_created: u32,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static HOOK: RefCell<Option<HHOOK>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with the app state, unless it is busy (re-entered from a modal loop).
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--screenshot") {
+        screenshot(&args[2..]);
+        return;
+    }
+
+    // only one copy
+    let _mutex = unsafe { CreateMutexW(None, false, w!("Local\\KeyboardWallpaperApp")) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { return; }
+
+    config::ensure_files();
+    config::reset_log();
+    config::log(&format!("Keyboard Wallpaper {} started", env!("CARGO_PKG_VERSION")));
+
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        for (name, proc_) in [(w!("KeyboardWallpaperHost"), Some(host_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT)), (w!("KeyboardWallpaperWall"), Some(wall_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT))] {
+            let wc = WNDCLASSW { lpfnWndProc: proc_, hInstance: hinst, lpszClassName: name, hCursor: cursor, ..Default::default() };
+            RegisterClassW(&wc);
+        }
+        let host = CreateWindowExW(WS_EX_TOOLWINDOW, w!("KeyboardWallpaperHost"), w!("Keyboard Wallpaper"), WS_POPUP,
+                                   0, 0, 0, 0, None, None, Some(hinst), None).expect("host window");
+        let Ok(renderer) = Renderer::new() else { config::log("Direct2D not available"); return };
+
+        let mut app = App {
+            host, wall: HWND::default(), placement: None, gpu: None, dirty: true, renderer,
+            settings: Settings::default(), settings_file: Watched::new(config::settings_path()),
+            keywords: Vec::new(), keywords_file: Watched::new(config::keywords_path()),
+            layout_kind: layout::Kind::Iso, keys: Vec::new(), vis: Vec::new(), index: HashMap::new(),
+            held: HashMap::new(), line: text::Line::default(), translator: input::Translator::new(),
+            matcher: input::Matcher::default(), launches: Vec::new(),
+            paused: false, busy: false, animating: false,
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+        };
+        reload_config(&mut app);
+        APP.with(|a| *a.borrow_mut() = Some(app));
+
+        create_wall();
+        add_tray(host);
+
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinst), 0);
+        match hook {
+            Ok(h) => HOOK.with(|x| *x.borrow_mut() = Some(h)),
+            Err(e) => config::log(&format!("keyboard hook failed: {e}")),
+        }
+        // repaint when the window in front changes (leaving a full-screen game)
+        let _win_event = SetWinEventHook(0x0003 /* EVENT_SYSTEM_FOREGROUND */, 0x0003, None,
+                                         Some(foreground_changed), 0, 0, 0 /* WINEVENT_OUTOFCONTEXT */);
+        SetTimer(Some(host), TIMER_HOUSEKEEPING, 500, None);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        shutdown();
+    }
+}
+
+// ------------------------------------------------------------------ wallpaper window
+
+fn create_wall() {
+    let Some(host) = with_app(|a| a.host) else { return };
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let Ok(wall) = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP, w!("KeyboardWallpaperWall"), w!(""),
+                                       WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst), None) else {
+            config::log("could not create the wallpaper window");
+            return;
+        };
+        let placement = desktop::attach(wall);
+        match &placement {
+            Some(p) => config::log(&format!("attached to the desktop ({:?}), area {}x{}", p.mode,
+                                            p.rect.right - p.rect.left, p.rect.bottom - p.rect.top)),
+            None => config::log("could not find the desktop window - will retry"),
+        }
+        let ok = placement.is_some();
+        with_app(|a| { a.wall = wall; a.placement = placement; a.gpu = None; a.dirty = true; });
+        if !ok { let _ = DestroyWindow(wall); with_app(|a| a.wall = HWND::default()); }
+        let _ = host;
+        request_frame();
+    }
+}
+
+fn destroy_wall() {
+    if let Some(wall) = with_app(|a| { let w = a.wall; a.wall = HWND::default(); a.gpu = None; a.placement = None; w }) {
+        if !wall.0.is_null() { unsafe { let _ = DestroyWindow(wall); } }
+    }
+}
+
+/// Asks for a new frame; frames are drawn on the timer (about 60 per second)
+/// only while something changes or moves - an idle wallpaper costs nothing.
+fn request_frame() {
+    with_app(|a| {
+        a.dirty = true;
+        if !a.animating && !a.wall.0.is_null() && !a.paused {
+            unsafe { SetTimer(Some(a.host), TIMER_ANIM, 15, None); }
+            a.animating = true;
+        }
+    });
+}
+
+fn frame_tick() {
+    with_app(|a| {
+        let skip = a.paused || a.wall.0.is_null()
+            || (a.settings.pause_in_fullscreen && desktop::fullscreen_app());
+        if (!a.dirty && !a.busy) || skip {
+            unsafe { let _ = KillTimer(Some(a.host), TIMER_ANIM); }
+            a.animating = false;
+            return;
+        }
+        a.dirty = false;
+        let Some(p) = &a.placement else { return };
+        let (w, h) = ((p.rect.right - p.rect.left) as u32, (p.rect.bottom - p.rect.top) as u32);
+        if a.gpu.is_none() {
+            match gpu::Gpu::new(&a.renderer.d2d, a.wall, w, h) {
+                Ok(g) => a.gpu = Some(g),
+                Err(e) => { config::log(&format!("graphics setup failed: {e}")); return; }
+            }
+        }
+        let area = Area {
+            x: (p.primary.left - p.rect.left) as f32, y: (p.primary.top - p.rect.top) as f32,
+            w: (p.primary.right - p.primary.left) as f32, h: (p.primary.bottom - p.primary.top) as f32,
+        };
+        let g = a.gpu.take().unwrap();
+        let mut busy = false;
+        let r = g.frame(|rt| {
+            busy = a.renderer.draw(rt, &a.settings, &a.keys, &a.vis, &mut a.line, area, Instant::now());
+        });
+        a.busy = busy;
+        match r {
+            Ok(()) => a.gpu = Some(g),
+            Err(e) => { config::log(&format!("drawing failed, recreating graphics: {e}")); a.dirty = true; }
+        }
+    });
+}
+
+// ------------------------------------------------------------------ keyboard
+
+unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let extended = k.flags.0 & LLKHF_EXTENDED.0 != 0;
+        on_key(k.vkCode, k.scanCode, extended, down);
+    }
+    // never swallow keys - always pass them on
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
+    let mods = input::current_mods();
+    let launch = with_app(|a| {
+        let code = input::key_code(vk, sc, extended);
+        let now = Instant::now();
+        let idx = a.index.get(&code).copied();
+        if !down {
+            a.held.remove(&code);
+            if let Some(i) = idx { a.vis[i].held = false; a.vis[i].last_up = Some(now); }
+            return false;
+        }
+        let repeat = a.held.insert(code, vk).is_some();
+        if let Some(i) = idx { a.vis[i].held = true; }
+        if vk == 0x14 && !repeat { a.translator.caps = !a.translator.caps; }
+
+        // text and keywords only while the desktop itself has the focus
+        if !input::on_desktop() { a.matcher.reset(); return false; }
+        let Some(typed) = a.translator.translate(vk, sc, mods) else { return false };
+        match &typed {
+            input::Typed::Text(s) => a.line.push(s, a.settings.text_stay),
+            input::Typed::Backspace => a.line.backspace(),
+            input::Typed::Clear => a.line.clear(),
+        }
+        if let Some(hit) = a.matcher.feed(&typed, code, &a.keywords) {
+            for c in &hit.codes {
+                if let Some(&i) = a.index.get(c) { a.vis[i].kw_at = Some(now); }
+            }
+            a.line.mark_keyword(hit.keyword.word.len());
+            a.launches.push(hit.keyword);
+            return true;
+        }
+        false
+    });
+    if launch == Some(true) {
+        if let Some(host) = with_app(|a| a.host) {
+            unsafe { let _ = PostMessageW(Some(host), WM_LAUNCH, WPARAM(0), LPARAM(0)); }
+        }
+    }
+    request_frame();
+}
+
+unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    request_frame();
+}
+
+// ------------------------------------------------------------------ config
+
+fn reload_config(a: &mut App) {
+    if let Some(text) = a.settings_file.changed() {
+        match config::parse_settings(&text) {
+            Ok(s) => { a.settings = s; config::log("settings loaded"); }
+            Err(e) => config::log(&format!("settings.json has an error, keeping the old settings: {e}")),
+        }
+        let kind = match a.settings.layout.as_str() {
+            "iso" => layout::Kind::Iso,
+            "ansi" => layout::Kind::Ansi,
+            _ => layout::detect(),
+        };
+        if kind != a.layout_kind || a.keys.is_empty() {
+            a.layout_kind = kind;
+            a.keys = layout::keys(kind);
+            a.vis = vec![KeyVis::default(); a.keys.len()];
+            a.index = a.keys.iter().enumerate().map(|(i, k)| (k.sc, i)).collect();
+        }
+        a.busy = true;
+    }
+    if let Some(text) = a.keywords_file.changed() {
+        match config::parse_keywords(&text) {
+            Ok(k) => {
+                config::log(&format!("keywords loaded: {}", k.iter().map(|k| k.word.iter().collect::<String>()).collect::<Vec<_>>().join(", ")));
+                a.keywords = k;
+            }
+            Err(e) => config::log(&format!("keywords.json has an error, keeping the old keywords: {e}")),
+        }
+    }
+}
+
+fn housekeeping() {
+    let need_wall = with_app(|a| {
+        reload_config(a);
+        // key-up events can get lost (Win+L, UAC prompts): release what Windows no longer reports
+        let now = Instant::now();
+        let stuck: Vec<u32> = a.held.iter()
+            .filter(|(_, vk)| unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(**vk as i32) } as u16 & 0x8000 == 0)
+            .map(|(c, _)| *c).collect();
+        for c in stuck {
+            a.held.remove(&c);
+            if let Some(&i) = a.index.get(&c) { a.vis[i].held = false; a.vis[i].last_up = Some(now); }
+        }
+        !a.paused && (a.wall.0.is_null() || !unsafe { IsWindow(Some(a.wall)) }.as_bool())
+    });
+    if need_wall == Some(true) { destroy_wall(); create_wall(); }
+    if with_app(|a| a.busy) == Some(true) { request_frame(); }
+}
+
+// ------------------------------------------------------------------ host window, tray
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let taskbar_created = with_app(|a| a.taskbar_created).unwrap_or(0);
+    match msg {
+        WM_TIMER if wp.0 == TIMER_ANIM => { frame_tick(); LRESULT(0) }
+        WM_TIMER if wp.0 == TIMER_HOUSEKEEPING => { housekeeping(); LRESULT(0) }
+        WM_LAUNCH => {
+            let list = with_app(|a| std::mem::take(&mut a.launches)).unwrap_or_default();
+            for k in list {
+                match input::launch(&k.open) {
+                    Ok(()) => config::log(&format!("keyword '{}' -> {}", k.word.iter().collect::<String>(), k.label)),
+                    Err(e) => config::log(&format!("could not open {}: {e}", k.open)),
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            let event = (lp.0 as u32) & 0xFFFF;
+            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU { unsafe { show_menu(hwnd) }; }
+            if event == WM_LBUTTONDBLCLK { open_in_editor(&config::settings_path()); }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match wp.0 & 0xFFFF {
+                ID_PAUSE => toggle_pause(),
+                ID_SETTINGS => open_in_editor(&config::settings_path()),
+                ID_KEYWORDS => open_in_editor(&config::keywords_path()),
+                ID_FOLDER => open_folder(),
+                ID_AUTOSTART => config::set_autostart(!config::autostart_enabled()),
+                ID_QUIT => unsafe { PostQuitMessage(0) },
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => { destroy_wall(); create_wall(); LRESULT(0) }
+        WM_ENDSESSION => { shutdown(); LRESULT(0) }
+        // "taskkill" / Task Manager "End task": quit cleanly (restores the normal wallpaper)
+        WM_CLOSE => { unsafe { PostQuitMessage(0) }; LRESULT(0) }
+        m if m == taskbar_created && m != 0 => {
+            // Explorer restarted: tray icon and desktop windows are new
+            unsafe { add_tray(hwnd) };
+            destroy_wall();
+            create_wall();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+unsafe extern "system" fn wall_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe { BeginPaint(hwnd, &mut ps); let _ = EndPaint(hwnd, &ps); }
+            request_frame();
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DESTROY => {
+            with_app(|a| if a.wall == hwnd { a.wall = HWND::default(); a.gpu = None; });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn toggle_pause() {
+    let paused = with_app(|a| { a.paused = !a.paused; a.paused }).unwrap_or(false);
+    if paused {
+        destroy_wall();
+        desktop::restore_wallpaper();
+        config::log("paused");
+    } else {
+        create_wall();
+        config::log("resumed");
+    }
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let paused = with_app(|a| a.paused).unwrap_or(false);
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, MF_STRING | check(paused), ID_PAUSE, w!("Pause"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings…"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_KEYWORDS, w!("Keywords…"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_FOLDER, w!("Open settings folder"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING | check(config::autostart_enabled()), ID_AUTOSTART, w!("Start with Windows"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, None, hwnd, None);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+}
+
+fn open_in_editor(path: &std::path::Path) {
+    unsafe {
+        ShellExecuteW(None, w!("open"), w!("notepad.exe"), &HSTRING::from(format!("\"{}\"", path.display())),
+                      PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn open_folder() {
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(config::dir().as_os_str()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: make_icon(),
+        ..Default::default()
+    };
+    for (i, c) in "Keyboard Wallpaper".encode_utf16().enumerate() { nid.szTip[i] = c; }
+    nid
+}
+
+unsafe fn add_tray(hwnd: HWND) {
+    let nid = tray_data(hwnd);
+    unsafe { let _ = Shell_NotifyIconW(NIM_ADD, &nid); }
+}
+
+/// A tiny keyboard drawn into a 32x32 icon (no image files needed).
+fn make_icon() -> HICON {
+    let mut px = vec![0u32; 32 * 32];
+    let white = 0xFFEDEDF2u32;
+    let mut set = |x: usize, y: usize| px[y * 32 + x] = white;
+    for x in 2..30 { set(x, 8); set(x, 24); }
+    for y in 8..25 { set(2, y); set(29, y); }
+    for row in [12usize, 16] {
+        for col in 0..6 { let x = 6 + col * 4; set(x, row); set(x + 1, row); set(x, row + 1); set(x + 1, row + 1); }
+    }
+    for x in 9..23 { set(x, 20); set(x, 21); }
+    unsafe {
+        let color = CreateBitmap(32, 32, 1, 32, Some(px.as_ptr() as *const _));
+        let mask = CreateBitmap(32, 32, 1, 1, Some(vec![0u8; 32 * 4].as_ptr() as *const _));
+        let info = ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: color, ..Default::default() };
+        let icon = CreateIconIndirect(&info).unwrap_or_default();
+        let _ = DeleteObject(color.into());
+        let _ = DeleteObject(mask.into());
+        icon
+    }
+}
+
+fn shutdown() {
+    HOOK.with(|h| if let Some(h) = h.borrow_mut().take() { unsafe { let _ = UnhookWindowsHookEx(h); } });
+    if let Some(host) = with_app(|a| a.host) {
+        let nid = tray_data(host);
+        unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
+    }
+    destroy_wall();
+    desktop::restore_wallpaper();
+    config::log("stopped");
+}
+
+// ------------------------------------------------------------------ screenshots
+
+/// keyboard-wallpaper.exe --screenshot out.png idle|typing|keyword [iso|ansi] [width height]
+fn screenshot(args: &[String]) {
+    let path = args.first().cloned().unwrap_or_else(|| "screenshot.png".into());
+    let scene = args.get(1).map(String::as_str).unwrap_or("idle");
+    let kind = if args.get(2).map(String::as_str) == Some("ansi") { layout::Kind::Ansi } else { layout::Kind::Iso };
+    let width = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1600);
+    let height = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(900);
+    let s = Settings::default();
+    let keys = layout::keys(kind);
+    let mut vis = vec![KeyVis::default(); keys.len()];
+    let mut line = text::Line::default();
+    let now = Instant::now();
+    let light = |vis: &mut Vec<KeyVis>, codes: &[u32], kw: bool| {
+        for c in codes {
+            if let Some(i) = keys.iter().position(|k| k.sc == *c) {
+                if kw { vis[i].kw_at = Some(now + std::time::Duration::from_secs(3600)); } else { vis[i].held = true; }
+            }
+        }
+    };
+    match scene {
+        "typing" => { line.push("hello world", 3600.0); light(&mut vis, &[0x20], false); }
+        "keyword" => {
+            line.push("claude", 3600.0);
+            line.mark_keyword(6);
+            light(&mut vis, &[0x2E, 0x26, 0x1E, 0x16, 0x20, 0x12], true);
+        }
+        _ => {}
+    }
+    if let Err(e) = render::render_png(&path, width, height, &s, &keys, &vis, &mut line, now) {
+        eprintln!("screenshot failed: {e}");
+    }
+}
