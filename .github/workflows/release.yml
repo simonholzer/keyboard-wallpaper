@@ -17,7 +17,7 @@ jobs:
           - os: windows-latest
             artifact: keyboard-wallpaper.exe
             path: target/release/keyboard-wallpaper.exe
-          - os: macos-14
+          - os: macos-15-intel
             artifact: Keyboard-Wallpaper-mac.zip
             path: mac/build/Keyboard-Wallpaper-mac.zip
           - os: ubuntu-22.04
