@@ -172,8 +172,9 @@ fn file_name(path: &str) -> Option<String> {
     std::path::Path::new(path.trim_matches('"')).file_name().map(|f| f.to_string_lossy().to_lowercase())
 }
 
-/// The newest window of a running program (file name like "zen.exe"), if any.
-pub fn running_window(exe: &str) -> Option<HWND> {
+/// The newest window of a running program (file name like "zen.exe"), if
+/// any - optionally only one with a given taskbar app ID (one Chrome profile).
+pub fn running_window(exe: &str, app_id: Option<&str>) -> Option<HWND> {
     let me = std::process::id();
     let exe = exe.to_lowercase();
     // EnumWindows goes front to back: the first match is the one used last
@@ -181,7 +182,55 @@ pub fn running_window(exe: &str) -> Option<HWND> {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)); }
         pid != me && !title(h).is_empty() && process_exe(pid).as_deref() == Some(exe.as_str())
+            && app_id.is_none_or(|id| window_app_id(h).is_some_and(|w| w.eq_ignore_ascii_case(id)))
     })
+}
+
+/// The taskbar app ID (AppUserModelID) a window has set for itself.
+fn window_app_id(h: HWND) -> Option<String> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(h).ok()?;
+        let mut v = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        let s = PropVariantToStringAlloc(&v).ok();
+        let _ = PropVariantClear(&mut v);
+        let s = s?;
+        let out = s.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(s.0 as *const _));
+        out.filter(|x| !x.is_empty())
+    }
+}
+
+/// Program path and arguments of a shortcut.
+fn read_shortcut(path: &str) -> Option<(String, String)> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut buf = [0u16; 520];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let exe = String::from_utf16_lossy(&buf[..n]);
+        let mut abuf = [0u16; 1024];
+        let _ = link.GetArguments(&mut abuf);
+        let n = abuf.iter().position(|&c| c == 0).unwrap_or(0);
+        Some((exe, String::from_utf16_lossy(&abuf[..n])))
+    }
+}
+
+/// The taskbar app ID of a Chrome profile window, for a shortcut that starts
+/// chrome.exe --profile-directory="...": "Chrome" for the first profile,
+/// "Chrome.UserData.Profile2" for "Profile 2" and so on.
+pub fn target_app_id(target: &str) -> Option<String> {
+    let t = crate::input::expand_env(target);
+    if !t.to_lowercase().ends_with(".lnk") { return None; }
+    let (exe, args) = read_shortcut(&t)?;
+    if file_name(&exe).as_deref() != Some("chrome.exe") { return None; }
+    let rest = &args[args.find("--profile-directory=")? + "--profile-directory=".len()..];
+    let dir: String = if let Some(r) = rest.strip_prefix('"') { r.split('"').next()?.into() } else { rest.split_whitespace().next()?.into() };
+    Some(if dir.eq_ignore_ascii_case("Default") { "Chrome".into() } else { format!("Chrome.UserData.{}", dir.replace(' ', "")) })
 }
 
 /// The program a keyword target starts, if it can be known: an .exe, a

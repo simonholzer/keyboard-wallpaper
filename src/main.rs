@@ -433,7 +433,8 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             for k in list {
                 if k.switch {
                     let exe = k.process.clone().or_else(|| focus::target_exe(&k.open));
-                    match exe.as_deref().and_then(focus::running_window) {
+                    let app_id = k.app_id.clone().or_else(|| focus::target_app_id(&k.open));
+                    match exe.as_deref().and_then(|e| focus::running_window(e, app_id.as_deref())) {
                         Some(win) => {
                             config::log(&format!("keyword '{}' -> switching to '{}'", k.word.iter().collect::<String>(), focus::title(win)));
                             // bring it forward now, and retry for a moment if Windows refuses

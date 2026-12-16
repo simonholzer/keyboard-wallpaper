@@ -153,6 +153,8 @@ struct RawKeyword {
     open: Option<String>,
     switch: Option<bool>,
     process: Option<String>,
+    #[serde(rename = "appId")]
+    app_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +166,9 @@ pub struct Keyword {
     pub switch: bool,
     /// program to look for (e.g. zen.exe); found from `open` when not given
     pub process: Option<String>,
+    /// taskbar app ID the window must have (e.g. one Chrome profile); found
+    /// from a Chrome shortcut with --profile-directory when not given
+    pub app_id: Option<String>,
 }
 
 /// Re-reads a file only when its modification time changed.
@@ -203,7 +208,8 @@ pub fn parse_keywords(text: &str) -> Result<Vec<Keyword>, String> {
         let w: Vec<char> = word.to_lowercase().chars().collect();
         if w.is_empty() { continue; }
         out.push(Keyword { label: k.label.unwrap_or_else(|| word.clone()), word: w, open,
-                           switch: k.switch.unwrap_or(false), process: k.process.filter(|p| !p.trim().is_empty()) });
+                           switch: k.switch.unwrap_or(false), process: k.process.filter(|p| !p.trim().is_empty()),
+                           app_id: k.app_id.filter(|p| !p.trim().is_empty()) });
     }
     // longest first, so "notes2" wins over "notes"
     out.sort_by(|a, b| b.word.len().cmp(&a.word.len()));
