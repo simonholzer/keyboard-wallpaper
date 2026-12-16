@@ -1,11 +1,12 @@
 //! Drawing with Direct2D / DirectWrite. Same proportions and timings as the
 //! Wallpaper Engine version (index.html), so both look the same.
 
-use crate::config::{Color, Settings};
+use crate::config::{self, Color, Settings};
 use crate::layout::{Key, BOARD_H, BOARD_W};
 use crate::text::Line;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Instant, UNIX_EPOCH};
 use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -28,7 +29,36 @@ pub struct Renderer {
     pub d2d: ID2D1Factory1,
     dw: IDWriteFactory,
     format: Option<(String, f32, IDWriteTextFormat)>,
+    custom: Option<(String, IDWriteFontCollection, String)>,
     glyphs: HashMap<char, (IDWriteTextLayout, f32)>,
+}
+
+fn file_font_key(path: &Path) -> String {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    format!("file:{}:{mtime}", path.display())
+}
+
+fn font_key(setting: &str) -> String {
+    config::font_path(setting).map(|p| file_font_key(&p)).unwrap_or_else(|| format!("name:{setting}"))
+}
+
+unsafe fn localized_family_name(names: &IDWriteLocalizedStrings) -> Option<String> {
+    if names.GetCount() == 0 { return None; }
+    let mut index = 0u32;
+    let mut exists = windows::core::BOOL(0);
+    let _ = names.FindLocaleName(windows::core::w!("en-us"), &mut index, &mut exists);
+    if !exists.as_bool() {
+        let mut idx = 0u32;
+        let mut ex = windows::core::BOOL(0);
+        let _ = names.FindLocaleName(windows::core::w!("en"), &mut idx, &mut ex);
+        index = if ex.as_bool() { idx } else { 0 };
+    }
+    let len = names.GetStringLength(index).ok()? as usize;
+    let mut buf = vec![0u16; len + 1];
+    names.GetString(index, &mut buf).ok()?;
+    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
 impl Renderer {
@@ -38,6 +68,7 @@ impl Renderer {
                 d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
                 dw: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 format: None,
+                custom: None,
                 glyphs: HashMap::new(),
             })
         }
@@ -53,26 +84,63 @@ impl Renderer {
         }
     }
 
+    /// Loads a font file into a private DirectWrite collection and returns the
+    /// collection plus its family name. The collection stays cached so the
+    /// text format can keep using it.
+    fn custom_collection(&mut self, path: &Path) -> Option<(IDWriteFontCollection, String)> {
+        let key = file_font_key(path);
+        if let Some((k, coll, name)) = &self.custom {
+            if k == &key { return Some((coll.clone(), name.clone())); }
+        }
+        unsafe {
+            let factory5: IDWriteFactory5 = self.dw.cast().ok()?;
+            let file = self.dw.CreateFontFileReference(
+                &HSTRING::from(path.as_os_str().to_string_lossy().as_ref()), None).ok()?;
+            let builder = factory5.CreateFontSetBuilder().ok()?;
+            builder.AddFontFile(&file).ok()?;
+            let set = builder.CreateFontSet().ok()?;
+            let factory3: IDWriteFactory3 = self.dw.cast().ok()?;
+            let coll: IDWriteFontCollection = factory3.CreateFontCollectionFromFontSet(&set).ok()?.into();
+            if coll.GetFontFamilyCount() == 0 { return None; }
+            let family = coll.GetFontFamily(0).ok()?;
+            let names = family.GetFamilyNames().ok()?;
+            let name = localized_family_name(&names)?;
+            self.custom = Some((key, coll.clone(), name.clone()));
+            Some((coll, name))
+        }
+    }
+
     fn text_format(&mut self, family: &str, size: f32) -> Option<IDWriteTextFormat> {
+        let key = font_key(family);
         if let Some((f, s, fmt)) = &self.format {
-            if f == family && (*s - size).abs() < 0.01 { return Some(fmt.clone()); }
+            if f == &key && (*s - size).abs() < 0.01 { return Some(fmt.clone()); }
+        }
+        let mut collection = None;
+        let mut custom_name = None;
+        if let Some(path) = config::font_path(family) {
+            if let Some((coll, name)) = self.custom_collection(&path) {
+                collection = Some(coll);
+                custom_name = Some(name);
+            }
         }
         // "OCR A Extended" is "OCR A" + style "Extended" for DirectWrite: try the
         // full name first, then drop words from the end, then a safe fallback
-        let words: Vec<&str> = family.split_whitespace().collect();
-        let name = (1..=words.len()).rev()
-            .map(|n| words[..n].join(" "))
-            .find(|n| self.font_exists(n))
-            .unwrap_or_else(|| "Consolas".to_string());
+        let name = custom_name.unwrap_or_else(|| {
+            let words: Vec<&str> = family.split_whitespace().collect();
+            (1..=words.len()).rev()
+                .map(|n| words[..n].join(" "))
+                .find(|n| self.font_exists(n))
+                .unwrap_or_else(|| "Consolas".to_string())
+        });
         let fmt = unsafe {
-            self.dw.CreateTextFormat(&HSTRING::from(name), None, DWRITE_FONT_WEIGHT_NORMAL,
+            self.dw.CreateTextFormat(&HSTRING::from(name), collection.as_ref(), DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, windows::core::w!("en-us")).ok()?
         };
         unsafe {
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
-        self.format = Some((family.to_string(), size, fmt.clone()));
+        self.format = Some((key, size, fmt.clone()));
         self.glyphs.clear();
         Some(fmt)
     }

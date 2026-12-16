@@ -3,6 +3,7 @@
 // Coordinates are top-left based (the views are flipped).
 
 import AppKit
+import CoreText
 
 let keywordTime = 1.1   // seconds the keyword colour stays on the keys
 
@@ -14,12 +15,40 @@ struct KeyVis {
 
 final class Painter {
     private var fontCache: (String, CGFloat, NSFont)?
+    private var customFamilies: [String: String] = [:]
     private var widths: [Character: CGFloat] = [:]
 
-    /// The font by name or family; "OCR A Extended" also as "OCR A"; Menlo if missing.
+    private func fileKey(_ path: String) -> String {
+        let m = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        return "file:\(path):\(m?.timeIntervalSince1970 ?? 0)"
+    }
+
+    private func fontKey(_ family: String) -> String {
+        guard let path = Paths.fontPath(family) else { return "name:\(family)" }
+        return fileKey(path)
+    }
+
+    /// Registers a font file for this process and returns its family name.
+    private func customFamily(_ path: String) -> String? {
+        let key = fileKey(path)
+        if let family = customFamilies[key] { return family }
+        let url = URL(fileURLWithPath: path)
+        var error: Unmanaged<CFError>?
+        _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+        guard let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+              let first = descriptors.first,
+              let family = CTFontDescriptorCopyAttribute(first, kCTFontFamilyNameAttribute) as? String else { return nil }
+        customFamilies[key] = family
+        return family
+    }
+
+    /// The font by name, family or font file path; "OCR A Extended" also as
+    /// "OCR A"; Menlo if missing.
     private func font(_ family: String, _ size: CGFloat) -> NSFont {
-        if let c = fontCache, c.0 == family, c.1 == size { return c.2 }
-        let words = family.split(separator: " ").map(String.init)
+        let key = fontKey(family)
+        if let c = fontCache, c.0 == key, c.1 == size { return c.2 }
+        let lookup = Paths.fontPath(family).flatMap { customFamily($0) } ?? family
+        let words = lookup.split(separator: " ").map(String.init)
         var found: NSFont?
         var n = words.count
         while found == nil && n > 0 {
@@ -29,7 +58,7 @@ final class Painter {
             n -= 1
         }
         let f = found ?? NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-        fontCache = (family, size, f)
+        fontCache = (key, size, f)
         widths = [:]
         return f
     }

@@ -15,6 +15,17 @@ pub fn settings_path() -> PathBuf { dir().join("settings.json") }
 pub fn keywords_path() -> PathBuf { dir().join("keywords.json") }
 pub fn log_path() -> PathBuf { dir().join("log.txt") }
 
+/// Resolves the `font` setting to a font file. Absolute paths are used as-is;
+/// relative paths are relative to the settings folder.
+pub fn font_path_in(base: &Path, value: &str) -> Option<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() { return None; }
+    let p = PathBuf::from(value);
+    let path = if p.is_absolute() { p } else { base.join(p) };
+    path.is_file().then_some(path)
+}
+pub fn font_path(value: &str) -> Option<PathBuf> { font_path_in(&dir(), value) }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color { pub r: f64, pub g: f64, pub b: f64 }
 
@@ -98,7 +109,7 @@ fn convert(r: RawSettings) -> Settings {
 }
 
 pub const DEFAULT_SETTINGS: &str = r##"{
-  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US).",
+  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US). font: an installed font name or a path to a .ttf/.otf/.ttc file (relative paths use this folder).",
   "keyColor": "#EDEDF2",
   "keywordColor": "#66D999",
   "outlineColor": "#FFFFFF",
@@ -183,6 +194,25 @@ pub fn log(msg: &str) {
 }
 
 pub fn reset_log() { let _ = std::fs::write(log_path(), ""); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_path_resolves_relative_and_absolute() {
+        let base = std::env::temp_dir().join(format!("kw-font-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("My Font.ttf");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(font_path_in(&base, "My Font.ttf"), Some(file.clone()));
+        assert_eq!(font_path_in(&base, &file.to_string_lossy()), Some(file));
+        assert_eq!(font_path_in(&base, "missing.ttf"), None);
+        assert_eq!(font_path_in(&base, "Consolas"), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
 
 // ------------------------------------------------------------------ autostart, install
 

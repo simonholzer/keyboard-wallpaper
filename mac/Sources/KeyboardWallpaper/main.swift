@@ -40,6 +40,11 @@ if args.count > 1 && args[1] == "--selftest" {
     check(kw?.count == 4, "default keywords parse")
     let st = try? Settings.parse(defaultSettings.data(using: .utf8)!)
     check(st?.font == "OCR A Extended" && st?.scale == 0.6, "default settings parse")
+    let tmpFont = FileManager.default.temporaryDirectory.appendingPathComponent("kw-font-test.ttf").path
+    _ = FileManager.default.createFile(atPath: tmpFont, contents: Data())
+    check(Paths.fontPath(tmpFont) == tmpFont, "custom font path resolves")
+    check(Paths.fontPath("Menlo") == nil, "font name is not a path")
+    try? FileManager.default.removeItem(atPath: tmpFont)
     let shown = DesktopFocus.shownWindows()
     for w in shown { print("info   window: \(w.owner) layer \(w.layer) \(Int(w.width))x\(Int(w.height))") }
     print("info front app: \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "none"); desktop focus: \(DesktopFocus().active), \(shown.count) windows on screen (\(shown.filter { $0.layer == 0 }.count) app windows)")

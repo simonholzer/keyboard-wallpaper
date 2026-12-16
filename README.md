@@ -66,7 +66,7 @@ Right-click the tray icon:
 | `showText` | `true` | Show typed text above the keyboard |
 | `textSeconds` | `1.2` | How long typed text stays after the idle pause ends, before it fades |
 | `textSize` | `100` | Text size in percent |
-| `font` | `OCR A Extended` | Any installed font, e.g. `Bahnschrift`, `Cascadia Mono`, `Consolas` |
+| `font` | `OCR A Extended` | An installed font name, e.g. `Bahnschrift`, `Cascadia Mono`, `Consolas`, or a path to a `.ttf`, `.otf` or `.ttc` file. Relative paths are relative to the settings folder |
 | `size` | `60` | Keyboard width in percent of the screen |
 | `verticalPosition` | `50` | 0 = top, 100 = bottom |
 | `layout` | `auto` | `auto`, `iso` (European, tall Enter) or `ansi` (US) |
@@ -74,6 +74,8 @@ Right-click the tray icon:
 | `winKeyShowsDesktop` | `false` | `true`: pressing the Windows key on its own shows the desktop (like `Win + D`) instead of opening Start; press it again to get your windows back. Shortcuts like `Win + E` still work, and Start still opens with a click or `Ctrl + Esc` |
 
 If a value is wrong (e.g. a missing comma), the last working settings stay in use and the reason is written to `log.txt` in the same folder.
+
+To use a custom font, put the font file in the settings folder and set `"font"` to its path, e.g. `"font": "fonts/MyFont.ttf"`. An absolute path also works. On Windows, use `/` or `\\` in the path.
 
 ## Installed apps and autocomplete
 
@@ -212,7 +214,7 @@ A keyboard icon appears in the menu bar at the top of the screen.
 
 The files are in `~/Library/Application Support/Keyboard Wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen`: on a Mac, full-screen apps have their own Space, so the wallpaper isn't drawn there anyway.
 
-Macs don't come with the font *OCR A Extended*, so the app uses **Menlo** instead. Install OCR A, or set `"font"` to any font you have, e.g. `"Andale Mono"`, `"Courier New"` or `"SF Mono"` (if installed).
+Macs don't come with the font *OCR A Extended*, so the app uses **Menlo** instead. Install OCR A, set `"font"` to any font you have, e.g. `"Andale Mono"`, `"Courier New"` or `"SF Mono"` (if installed), or set it to a font file path, e.g. `"font": "fonts/MyFont.ttf"`.
 
 Keywords on the Mac look like this:
 
@@ -307,7 +309,7 @@ The same as on Windows: Pause, Settings…, Keywords…, Open settings folder, S
 
 The files are in `~/.config/keyboard-wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen` and `winKeyShowsDesktop`.
 
-Most Linux systems don't have *OCR A Extended*, so the app uses **DejaVu Sans Mono** (or another monospace font) instead. Set `"font"` to any installed font, e.g. `"Ubuntu Mono"` or `"Fira Code"`.
+Most Linux systems don't have *OCR A Extended*, so the app uses **DejaVu Sans Mono** (or another monospace font) instead. Set `"font"` to any installed font, e.g. `"Ubuntu Mono"` or `"Fira Code"`, or to a font file path, e.g. `"font": "fonts/MyFont.ttf"`.
 
 **Click an empty spot of the desktop**, then type. Keywords look like this:
 

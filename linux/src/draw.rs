@@ -1,13 +1,14 @@
 //! Drawing with cairo / Pango. Same proportions and timings as the Windows
 //! version (render.rs), so all versions look the same.
 
-use crate::config::{Color, Settings};
+use crate::config::{self, Color, Settings};
 use crate::layout::{Key, BOARD_H, BOARD_W};
 use crate::text::Line;
 use gtk::cairo;
 use gtk::pango;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Instant, UNIX_EPOCH};
 
 pub const KW_TIME: f32 = 1.1; // seconds the keyword colour stays on the keys
 
@@ -30,21 +31,68 @@ pub struct Renderer {
 
 fn src(cr: &cairo::Context, c: Color, a: f64) { cr.set_source_rgba(c.r, c.g, c.b, a); }
 
+#[link(name = "fontconfig")]
+unsafe extern "C" {
+    fn FcConfigAppFontAddFile(config: *mut std::ffi::c_void, file: *const std::ffi::c_char) -> i32;
+    fn FcFreeTypeQuery(file: *const std::ffi::c_char, id: u32, blanks: *mut std::ffi::c_void, count: *mut u32) -> *mut std::ffi::c_void;
+    fn FcPatternGetString(pattern: *mut std::ffi::c_void, object: *const std::ffi::c_char, n: i32, s: *mut *mut std::ffi::c_char) -> i32;
+    fn FcPatternDestroy(pattern: *mut std::ffi::c_void);
+}
+
+fn file_font_key(path: &Path) -> String {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    format!("file:{}:{mtime}", path.display())
+}
+
+fn font_key(setting: &str) -> String {
+    config::font_path(setting).map(|p| file_font_key(&p)).unwrap_or_else(|| format!("name:{setting}"))
+}
+
+/// Loads a font file into fontconfig and returns its family name.
+pub fn custom_font_family(path: &Path) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut count = 0u32;
+        let pat = FcFreeTypeQuery(cpath.as_ptr(), 0, std::ptr::null_mut(), &mut count);
+        if pat.is_null() { return None; }
+        let mut family_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let res = FcPatternGetString(pat, c"family".as_ptr(), 0, &mut family_ptr);
+        let family = if res == 0 && !family_ptr.is_null() {
+            Some(CStr::from_ptr(family_ptr).to_string_lossy().into_owned())
+        } else { None };
+        FcPatternDestroy(pat);
+        let family = family?;
+        if FcConfigAppFontAddFile(std::ptr::null_mut(), cpath.as_ptr()) == 0 { return None; }
+        Some(family)
+    }
+}
+
 impl Renderer {
-    /// The font to use: the setting, then the setting without its last words
-    /// ("OCR A Extended" -> "OCR A"), then common monospace fonts.
+    /// The font to use: a font file path, the setting, then the setting without
+    /// its last words ("OCR A Extended" -> "OCR A"), then common monospace fonts.
     fn family(&mut self, wanted: &str) -> String {
-        if let Some((w, f)) = &self.family { if w == wanted { return f.clone(); } }
+        let key = font_key(wanted);
+        if let Some((w, f)) = &self.family { if w == &key { return f.clone(); } }
         let map = pangocairo::FontMap::default();
-        let have: Vec<String> = pango::prelude::FontMapExt::list_families(&map).iter()
-            .map(|f| pango::prelude::FontFamilyExt::name(f).to_string()).collect();
-        let exists = |n: &str| have.iter().any(|h| h.eq_ignore_ascii_case(n));
-        let words: Vec<&str> = wanted.split_whitespace().collect();
-        let found = (1..=words.len()).rev().map(|n| words[..n].join(" "))
-            .chain(["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"].map(String::from))
-            .find(|n| exists(n))
-            .unwrap_or_else(|| "Monospace".into());
-        self.family = Some((wanted.to_string(), found.clone()));
+        let custom = config::font_path(wanted).and_then(|p| custom_font_family(&p));
+        let found = if let Some(f) = custom {
+            pango::prelude::FontMapExt::changed(&map);
+            f
+        } else {
+            let have: Vec<String> = pango::prelude::FontMapExt::list_families(&map).iter()
+                .map(|f| pango::prelude::FontFamilyExt::name(f).to_string()).collect();
+            let exists = |n: &str| have.iter().any(|h| h.eq_ignore_ascii_case(n));
+            let words: Vec<&str> = wanted.split_whitespace().collect();
+            (1..=words.len()).rev().map(|n| words[..n].join(" "))
+                .chain(["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"].map(String::from))
+                .find(|n| exists(n))
+                .unwrap_or_else(|| "Monospace".into())
+        };
+        self.family = Some((key, found.clone()));
         self.widths.clear();
         found
     }

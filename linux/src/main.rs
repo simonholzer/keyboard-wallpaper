@@ -704,6 +704,10 @@ fn selftest() -> i32 {
     check(kw.as_ref().is_ok_and(|k| k.len() == 3), "default keywords parse");
     check(config::parse_settings(config::DEFAULT_SETTINGS).is_ok_and(|s| s.font == "OCR A Extended"), "default settings parse");
     check(config::parse_settings("\u{feff}{}").is_ok(), "settings with BOM parse");
+    let custom_font = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+    if std::path::Path::new(custom_font).exists() {
+        check(draw::custom_font_family(std::path::Path::new(custom_font)).is_some(), "custom font loads");
+    }
     let mut m = Matcher::default();
     let kws = kw.unwrap_or_default();
     let mut hit = None;
