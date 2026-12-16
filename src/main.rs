@@ -6,6 +6,7 @@
 
 mod config;
 mod desktop;
+mod focus;
 mod gpu;
 mod input;
 mod layout;
@@ -32,6 +33,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_LAUNCH: u32 = WM_APP + 2;
 const TIMER_ANIM: usize = 1;
 const TIMER_HOUSEKEEPING: usize = 2;
+const TIMER_FOCUS: usize = 3;
 const ID_PAUSE: usize = 1;
 const ID_SETTINGS: usize = 2;
 const ID_KEYWORDS: usize = 3;
@@ -63,6 +65,10 @@ struct App {
     busy: bool,
     animating: bool,
     taskbar_created: u32,
+    shell_hook: u32,
+    watch: Option<focus::Watch>,           // after a keyword: find its window and bring it forward
+    flashed: Vec<HWND>,                    // windows that flashed in the taskbar meanwhile
+    focus_tries: u32,
 }
 
 thread_local! {
@@ -114,12 +120,17 @@ fn main() {
             matcher: input::Matcher::default(), launches: Vec::new(),
             paused: false, busy: false, animating: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
+            watch: None,
+            flashed: Vec::new(),
+            focus_tries: 0,
         };
         reload_config(&mut app);
         APP.with(|a| *a.borrow_mut() = Some(app));
 
         create_wall();
         add_tray(host);
+        let _ = RegisterShellHookWindow(host); // new / flashing windows (see focus.rs)
 
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(hinst), 0);
         match hook {
@@ -223,6 +234,9 @@ fn frame_tick() {
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if k.dwExtraInfo == focus::INJECTED_TAG {
+            return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        }
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         let extended = k.flags.0 & LLKHF_EXTENDED.0 != 0;
         on_key(k.vkCode, k.scanCode, extended, down);
@@ -329,12 +343,20 @@ fn housekeeping() {
 // ------------------------------------------------------------------ host window, tray
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let taskbar_created = with_app(|a| a.taskbar_created).unwrap_or(0);
+    let (taskbar_created, shell_hook) = with_app(|a| (a.taskbar_created, a.shell_hook)).unwrap_or((0, 0));
     match msg {
         WM_TIMER if wp.0 == TIMER_ANIM => { frame_tick(); LRESULT(0) }
         WM_TIMER if wp.0 == TIMER_HOUSEKEEPING => { housekeeping(); LRESULT(0) }
+        WM_TIMER if wp.0 == TIMER_FOCUS => { focus_tick(hwnd); LRESULT(0) }
+        m if m == shell_hook && m != 0 => { on_shell_event(hwnd, wp.0, HWND(lp.0 as *mut core::ffi::c_void)); LRESULT(0) }
         WM_LAUNCH => {
             let list = with_app(|a| std::mem::take(&mut a.launches)).unwrap_or_default();
+            if let Some(k) = list.last() {
+                let watch = focus::Watch::new(&k.open, 8);
+                with_app(|a| { a.watch = Some(watch); a.flashed.clear(); a.focus_tries = 0; });
+                focus::allow_next_launch();
+                unsafe { SetTimer(Some(hwnd), TIMER_FOCUS, 150, None); }
+            }
             for k in list {
                 match input::launch(&k.open) {
                     Ok(()) => config::log(&format!("keyword '{}' -> {}", k.word.iter().collect::<String>(), k.label)),
@@ -390,6 +412,38 @@ unsafe extern "system" fn wall_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// A window was created or flashes in the taskbar while a keyword's window is
+/// awaited: a candidate.
+fn on_shell_event(_host: HWND, code: usize, win: HWND) {
+    if code != focus::HSHELL_WINDOWCREATED && code != focus::HSHELL_FLASH { return; }
+    with_app(|a| if a.watch.is_some() && !a.flashed.contains(&win) { a.flashed.push(win); });
+}
+
+fn focus_tick(host: HWND) {
+    let stop = |a: &mut App| { a.watch = None; a.flashed.clear(); unsafe { let _ = KillTimer(Some(host), TIMER_FOCUS); } };
+    let candidate = with_app(|a| {
+        let Some(w) = &a.watch else { stop(a); return None };
+        if Instant::now() > w.until { stop(a); return None; }
+        let found = w.find();
+        found.or_else(|| a.flashed.first().copied())
+    }).flatten();
+    let Some(win) = candidate else { return };
+    match focus::bring_to_front(win) {
+        Some(true) => {
+            config::log(&format!("brought '{}' to the front", focus::title(win)));
+            with_app(|a| stop(a));
+        }
+        None => {} // not shown yet
+        Some(false) => {
+            let give_up = with_app(|a| { a.focus_tries += 1; a.focus_tries >= 5 }).unwrap_or(true);
+            if give_up {
+                config::log(&format!("could not bring '{}' to the front", focus::title(win)));
+                with_app(|a| stop(a));
+            }
+        }
     }
 }
 

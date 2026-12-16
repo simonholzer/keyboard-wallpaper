@@ -173,7 +173,7 @@ pub fn launch(target: &str) -> std::io::Result<()> {
     std::process::Command::new("explorer.exe").raw_arg(format!("\"{expanded}\"")).spawn().map(|_| ())
 }
 
-fn expand_env(s: &str) -> String {
+pub fn expand_env(s: &str) -> String {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     let src: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     let mut dst = vec![0u16; 2048];

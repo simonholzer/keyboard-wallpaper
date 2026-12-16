@@ -16,7 +16,7 @@ One small program. No browser engine, no Wallpaper Engine, no installer. It uses
 
 - **Keys light up** when you press them, anywhere in Windows, and fade out softly.
 - **Typed text** floats above the keyboard and fades letter by letter, so there's never much on screen. It only appears while the desktop itself has the focus, never while you type in an app.
-- **Keywords**: type `chrome`, `notes`, `files`, ... on the desktop and that app opens. The word and its keys flash green. You can add your own.
+- **Keywords**: type `chrome`, `notes`, `files`, ... on the desktop and that app opens and comes to the front, even if it was already running or minimized. The word and its keys flash green. You can add your own.
 - **European (ISO) and US (ANSI) layouts**, picked from your keyboard language.
 - **Sits behind your desktop icons** like a normal wallpaper and works with multiple monitors and display scaling.
 - **Pauses itself** while a game or video runs in full screen.
@@ -81,6 +81,7 @@ If a value is wrong (e.g. a missing comma), the last working settings stay in us
 ```
 
 - The keyword is the name on the left (letters and numbers, lowercase).
+- To open a program with extra options (e.g. a specific Chrome profile), make a Windows shortcut (`.lnk`) with those options and use its path as `open`.
 - `open` can be a program (`C:\\...\\app.exe`), a file, a folder, a web link, or a Store/Start-menu app as `shell:AppsFolder\\<AppID>`.
 - To find an app's ID, run `Get-StartApps` in PowerShell.
 - In JSON, write every `\` as `\\`.
@@ -148,7 +149,7 @@ Render the README screenshots: `keyboard-wallpaper.exe --screenshot out.png idle
 - **Drawing**: Direct2D and DirectWrite on a Direct3D 11 swap chain shown through DirectComposition. It only draws while something changes, so an idle wallpaper costs nothing.
 - **Behind the icons**: the program asks Explorer to create the wallpaper layer (`WorkerW`) and places its window inside it, between the picture wallpaper and the icons. This works with the old and the new (Windows 11 24H2+) desktop structure.
 - **Keys**: a low-level keyboard hook (`WH_KEYBOARD_LL`) reports key positions. Characters come from `ToUnicodeEx` with your active layout, including AltGr and dead keys (`^` + `e` = `ê`), without disturbing the app you type in.
-- **Keywords** are opened through `explorer.exe`, so the new window comes to the front.
+- **Keywords** are opened through `explorer.exe`. Windows normally won't let a background program put a window in front (it only flashes in the taskbar), so for a few seconds the app looks for the window that the keyword opened or changed (for example Chrome adding a tab to a minimized window) and brings it forward.
 - **Settings** are plain JSON files checked twice a second for changes.
 
 ## macOS
