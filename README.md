@@ -16,6 +16,9 @@ One small program. No browser engine, no Wallpaper Engine, no admin rights neede
 
 - **Keys light up** when you press them, anywhere in Windows, and fade out softly.
 - **Typed text** floats above the keyboard and fades letter by letter, so there's never much on screen. It only appears while you're on the desktop (the desktop has the focus, or nothing but the desktop is on screen), never while you type in an app.
+- **Installed apps**: the background app checks the Start menu's app list every few seconds. New apps are picked up automatically, without a restart or a `keywords.json` entry.
+- **Autocomplete**: type part of an app name on the desktop and the full name appears above the typed text. Matching ignores case, spaces and punctuation, so `vis` or `visual st` proposes *Visual Studio Code*, and `chr` proposes *Google Chrome*. Press `Tab` or `Enter` to open it.
+- **Suggestions stay while you type**: the typed text and the proposed app stay on screen for the whole typing session, including long names and spaces. They only clear after you stop typing.
 - **Keywords**: type `chrome`, `notes`, `files`, ... on the desktop and that app opens and comes to the front, even if it was already running or minimized. The word and its keys flash green. You can add your own.
 - **European (ISO) and US (ANSI) layouts**, picked from your keyboard language.
 - **Sits behind your desktop icons** like a normal wallpaper and works with multiple monitors and display scaling.
@@ -61,9 +64,9 @@ Right-click the tray icon:
 | `background` | `#101012` | Background colour |
 | `keyFadeMs` | `300` | How long a key glows after you let go, in milliseconds |
 | `showText` | `true` | Show typed text above the keyboard |
-| `textSeconds` | `1.2` | How long a letter stays before it fades |
+| `textSeconds` | `1.2` | How long typed text stays after the idle pause ends, before it fades |
 | `textSize` | `100` | Text size in percent |
-| `font` | `OCR A Extended` | Any installed font, e.g. `Bahnschrift`, `Cascadia Mono`, `Consolas` |
+| `font` | `OCR A Extended` | An installed font name, e.g. `Bahnschrift`, `Cascadia Mono`, `Consolas`, or a path to a `.ttf`, `.otf` or `.ttc` file. Relative paths are relative to the settings folder |
 | `size` | `60` | Keyboard width in percent of the screen |
 | `verticalPosition` | `50` | 0 = top, 100 = bottom |
 | `layout` | `auto` | `auto`, `iso` (European, tall Enter) or `ansi` (US) |
@@ -71,6 +74,22 @@ Right-click the tray icon:
 | `winKeyShowsDesktop` | `false` | `true`: pressing the Windows key on its own shows the desktop (like `Win + D`) instead of opening Start; press it again to get your windows back. Shortcuts like `Win + E` still work, and Start still opens with a click or `Ctrl + Esc` |
 
 If a value is wrong (e.g. a missing comma), the last working settings stay in use and the reason is written to `log.txt` in the same folder.
+
+To use a custom font, put the font file in the settings folder and set `"font"` to its path, e.g. `"font": "fonts/MyFont.ttf"`. An absolute path also works. On Windows, use `/` or `\\` in the path.
+
+## Installed apps and autocomplete
+
+The background app scans the Windows Start menu's **All apps** list (classic programs and Store apps) at launch and every 4 seconds. Apps installed while it runs appear automatically. `log.txt` shows the number of detected apps and logs `new app detected: …` when an app is added.
+
+When you're on the desktop, type any part of an app's name:
+
+- `vis` or `visual st` proposes *Visual Studio Code*.
+- `chr` proposes *Google Chrome*; `edge` proposes *Microsoft Edge*.
+- Spaces, punctuation and case are ignored for matching. Text before the app name is ignored too, so `open vis` works.
+
+The proposed app name appears in green above the typed text. It stays there as long as you keep typing, even for long names, and only clears after a 5-second idle pause. Press `Tab` or `Enter` to open the proposed app. The space bar continues typing a multi-word name. `Esc` clears the text.
+
+Entries in `keywords.json` still open as soon as their keyword is typed. They also appear in autocomplete while you type their prefix.
 
 ## Keywords
 
@@ -126,8 +145,8 @@ The program has to see your keystrokes to light up the keys, so here is exactly 
 
 - Keystrokes are used only to draw the wallpaper and to recognise keywords. They are never saved, logged or sent anywhere. The program makes no network connections at all.
 - Text and keywords are only processed while the desktop has the focus. In apps (browsers, chats, password fields) only the key *positions* light up, no characters are read.
-- The typed text on screen is gone after about two seconds and is not stored.
-- `log.txt` contains only start/stop messages, settings errors and which keyword opened which app.
+- The typed text on screen goes away a few seconds after you stop typing and is not stored.
+- `log.txt` contains only start/stop messages, settings errors, which keyword or app opened, and the app names detected or removed during automatic app discovery.
 - The keys are passed on to Windows unchanged. The one exception is optional: with `winKeyShowsDesktop`, a lone Windows key press is turned into `Win + D`.
 - The source code is all here, about 2,000 lines of Rust: [`src/`](src).
 
@@ -199,7 +218,7 @@ A keyboard icon appears in the menu bar at the top of the screen.
 
 The files are in `~/Library/Application Support/Keyboard Wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen`: on a Mac, full-screen apps have their own Space, so the wallpaper isn't drawn there anyway.
 
-Macs don't come with the font *OCR A Extended*, so the app uses **Menlo** instead. Install OCR A, or set `"font"` to any font you have, e.g. `"Andale Mono"`, `"Courier New"` or `"SF Mono"` (if installed).
+Macs don't come with the font *OCR A Extended*, so the app uses **Menlo** instead. Install OCR A, set `"font"` to any font you have, e.g. `"Andale Mono"`, `"Courier New"` or `"SF Mono"` (if installed), or set it to a font file path, e.g. `"font": "fonts/MyFont.ttf"`.
 
 Keywords on the Mac look like this:
 
@@ -213,6 +232,8 @@ Keywords on the Mac look like this:
 ```
 
 `open` can be an app name as it appears in Applications, a bundle ID, a file or folder, or a link.
+
+The Mac version also discovers installed apps automatically: it scans `/Applications`, `/System/Applications` and `~/Applications` (plus their `Utilities` folders) at launch and every 4 seconds. Type part of an app name while you're on the desktop and its full name appears above the typed text. It stays while you keep typing; press `Tab` or `Return` to open it.
 
 **When can you type on the desktop?** macOS has no single desktop window, so the app counts you as being on the desktop when
 
@@ -292,7 +313,7 @@ The same as on Windows: Pause, Settings…, Keywords…, Open settings folder, S
 
 The files are in `~/.config/keyboard-wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen` and `winKeyShowsDesktop`.
 
-Most Linux systems don't have *OCR A Extended*, so the app uses **DejaVu Sans Mono** (or another monospace font) instead. Set `"font"` to any installed font, e.g. `"Ubuntu Mono"` or `"Fira Code"`.
+Most Linux systems don't have *OCR A Extended*, so the app uses **DejaVu Sans Mono** (or another monospace font) instead. Set `"font"` to any installed font, e.g. `"Ubuntu Mono"` or `"Fira Code"`, or to a font file path, e.g. `"font": "fonts/MyFont.ttf"`.
 
 **Click an empty spot of the desktop**, then type. Keywords look like this:
 
@@ -306,6 +327,8 @@ Most Linux systems don't have *OCR A Extended*, so the app uses **DejaVu Sans Mo
 ```
 
 `open` can be a link, a file or folder (`~/...` works), an app ID (the `.desktop` file name from `/usr/share/applications` or `~/.local/share/applications`) or any command.
+
+The Linux version also discovers installed apps automatically: it scans `~/.local/share/applications`, `/usr/share/applications`, `/usr/local/share/applications`, Flatpak and Snap exports at launch and every 4 seconds. Type part of an app name while the desktop has the focus and its full name appears above the typed text. It stays while you keep typing, even for long names, and only clears after a 5-second idle pause. Press `Tab` or `Return` to open it.
 
 ### Remove it
 

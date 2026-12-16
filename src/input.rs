@@ -171,7 +171,11 @@ fn compose(base: char, mark: char) -> Option<char> {
     match (it.next(), it.next()) { (Some(c), None) => Some(c), _ => None }
 }
 
-/// Remembers what was typed on the desktop and finds keywords in it.
+const MAX_INPUT: usize = 80;
+
+/// Remembers what was typed on the desktop, finds manual keywords in it and
+/// feeds autocomplete. The state ends only on launch, clear, focus loss or
+/// after an idle pause.
 #[derive(Default)]
 pub struct Matcher {
     typed: Vec<(char, u32)>, // (lower-case char, key code)
@@ -181,23 +185,30 @@ pub struct Matcher {
 pub struct Hit { pub keyword: Keyword, pub codes: Vec<u32> }
 
 impl Matcher {
-    pub fn reset(&mut self) { self.typed.clear(); }
+    pub fn reset(&mut self) { self.typed.clear(); self.last = None; }
+    pub fn is_empty(&self) -> bool { self.typed.is_empty() }
+    pub fn len(&self) -> usize { self.typed.len() }
+    pub fn codes(&self) -> Vec<u32> { self.typed.iter().map(|p| p.1).collect() }
+    pub fn text(&self) -> String { self.typed.iter().map(|p| p.0).collect() }
+
+    /// True after `idle` without a key press.
+    pub fn expired(&self, now: Instant, idle: Duration) -> bool {
+        self.last.is_some_and(|last| now.saturating_duration_since(last) > idle)
+    }
 
     pub fn feed(&mut self, t: &Typed, code: u32, keywords: &[Keyword]) -> Option<Hit> {
-        let now = Instant::now();
-        if self.last.is_some_and(|l| now - l > Duration::from_secs(5)) { self.typed.clear(); }
-        self.last = Some(now);
         match t {
             Typed::Text(s) => for c in s.chars().flat_map(char::to_lowercase) { self.typed.push((c, code)) },
             Typed::Backspace => { self.typed.pop(); }
-            Typed::Clear => self.typed.clear(),
+            Typed::Clear => { self.typed.clear(); }
         }
-        if self.typed.len() > 40 { self.typed.drain(..self.typed.len() - 40); }
+        if self.typed.len() > MAX_INPUT { self.typed.drain(..self.typed.len() - MAX_INPUT); }
+        self.last = if self.typed.is_empty() { None } else { Some(Instant::now()) };
         for kw in keywords {
             let n = kw.word.len();
             if self.typed.len() >= n && self.typed[self.typed.len() - n..].iter().map(|p| p.0).eq(kw.word.iter().copied()) {
                 let codes = self.typed[self.typed.len() - n..].iter().map(|p| p.1).collect();
-                self.typed.clear();
+                self.reset();
                 return Some(Hit { keyword: kw.clone(), codes });
             }
         }

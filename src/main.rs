@@ -4,6 +4,8 @@
 //! lights up the keys you press and shows what you type on the desktop.
 //! Typing a keyword on the desktop opens a program.
 
+mod apps;
+mod autocomplete;
 mod config;
 mod desktop;
 mod focus;
@@ -64,6 +66,10 @@ struct App {
     line: text::Line,
     translator: input::Translator,
     matcher: input::Matcher,
+    suggestion: Option<Keyword>,
+    discovered: Vec<Keyword>,            // installed apps found automatically
+    apps_rx: std::sync::mpsc::Receiver<Vec<Keyword>>,
+    apps_ready: bool,
     launches: Vec<Keyword>,
     paused: bool,
     busy: bool,
@@ -150,13 +156,15 @@ fn main() {
                                    0, 0, 0, 0, None, None, Some(hinst), None).expect("host window");
         let Ok(renderer) = Renderer::new() else { config::log("Direct2D not available"); return };
 
+        let (apps_tx, apps_rx) = std::sync::mpsc::channel();
         let mut app = App {
             host, wall: HWND::default(), placement: None, gpu: None, dirty: true, renderer,
             settings: Settings::default(), settings_file: Watched::new(config::settings_path()),
             keywords: Vec::new(), keywords_file: Watched::new(config::keywords_path()),
             layout_kind: layout::Kind::Iso, keys: Vec::new(), vis: Vec::new(), index: HashMap::new(),
             held: HashMap::new(), line: text::Line::default(), translator: input::Translator::new(),
-            matcher: input::Matcher::default(), launches: Vec::new(),
+            matcher: input::Matcher::default(), suggestion: None,
+            discovered: Vec::new(), apps_rx, apps_ready: false, launches: Vec::new(),
             paused: false, busy: false, animating: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             shell_hook: RegisterWindowMessageW(w!("SHELLHOOK")),
@@ -168,6 +176,7 @@ fn main() {
         };
         reload_config(&mut app);
         APP.with(|a| *a.borrow_mut() = Some(app));
+        start_app_discovery(apps_tx);
 
         create_wall();
         add_tray(host);
@@ -266,7 +275,8 @@ fn frame_tick() {
         let g = a.gpu.take().unwrap();
         let mut busy = false;
         let r = g.frame(|rt| {
-            busy = a.renderer.draw(rt, &a.settings, &a.keys, &a.vis, &mut a.line, area, Instant::now());
+            let suggestion = a.suggestion.as_ref().map(|k| k.label.as_str());
+            busy = a.renderer.draw(rt, &a.settings, &a.keys, &a.vis, &mut a.line, suggestion, area, Instant::now());
         });
         a.busy = busy;
         match r {
@@ -334,21 +344,45 @@ fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
         if vk == 0x14 && !repeat { a.translator.caps = !a.translator.caps; }
 
         // text and keywords only while the desktop itself has the focus
-        if !input::on_desktop() { a.matcher.reset(); return false; }
+        if !input::on_desktop() {
+            end_session(a);
+            return false;
+        }
+        // Tab or Enter opens the proposed app. Space keeps typing a long name.
+        if !repeat && matches!(vk, 0x09 | 0x0D) {
+            if let Some(app) = accept_suggestion(a, now) {
+                a.launches.push(app);
+                return true;
+            }
+        }
         let Some(typed) = a.translator.translate(vk, sc, mods) else { return false };
         match &typed {
-            input::Typed::Text(s) => a.line.push(s, a.settings.text_stay),
-            input::Typed::Backspace => a.line.backspace(),
-            input::Typed::Clear => a.line.clear(),
+            input::Typed::Text(s) => {
+                // A new session must not revive letters that were fading out.
+                if a.matcher.is_empty() && !a.line.held { a.line.discard(); }
+                a.line.push(s, a.settings.text_stay);
+                a.line.hold();
+            }
+            input::Typed::Backspace => {
+                a.line.backspace();
+                a.line.hold();
+            }
+            input::Typed::Clear => { a.line.clear(); }
         }
         if let Some(hit) = a.matcher.feed(&typed, code, &a.keywords) {
             for c in &hit.codes {
                 if let Some(&i) = a.index.get(c) { a.vis[i].kw_at = Some(now); }
             }
             a.line.mark_keyword(hit.keyword.word.len());
+            a.line.release(a.settings.text_stay);
+            a.suggestion = None;
             a.launches.push(hit.keyword);
             return true;
         }
+        if a.matcher.is_empty() && matches!(typed, input::Typed::Backspace) {
+            a.line.release(a.settings.text_stay);
+        }
+        refresh_suggestion(a);
         false
     });
     if launch == Some(true) {
@@ -360,15 +394,17 @@ fn on_key(vk: u32, sc: u32, extended: bool, down: bool) {
 }
 
 unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if !input::on_desktop() { with_app(end_session); }
     request_frame();
 }
 
 // ------------------------------------------------------------------ config
 
-fn reload_config(a: &mut App) {
+fn reload_config(a: &mut App) -> bool {
+    let mut changed = false;
     if let Some(text) = a.settings_file.changed() {
         match config::parse_settings(&text) {
-            Ok(s) => { a.settings = s; config::log("settings loaded"); }
+            Ok(s) => { a.settings = s; changed = true; config::log("settings loaded"); }
             Err(e) => config::log(&format!("settings.json has an error, keeping the old settings: {e}")),
         }
         let kind = match a.settings.layout.as_str() {
@@ -389,15 +425,99 @@ fn reload_config(a: &mut App) {
             Ok(k) => {
                 config::log(&format!("keywords loaded: {}", k.iter().map(|k| k.word.iter().collect::<String>()).collect::<Vec<_>>().join(", ")));
                 a.keywords = k;
+                changed = true;
             }
             Err(e) => config::log(&format!("keywords.json has an error, keeping the old keywords: {e}")),
         }
     }
+    if changed { refresh_suggestion(a); }
+    changed
+}
+
+fn refresh_suggestion(a: &mut App) {
+    // With the text bar hidden there is nothing to show, so do not accept a
+    // suggestion that the user cannot see either.
+    a.suggestion = if a.settings.text_bar {
+        autocomplete::top_suggestion(&a.matcher.text(), &a.keywords, &a.discovered)
+    } else {
+        None
+    };
+}
+
+fn end_session(a: &mut App) {
+    a.matcher.reset();
+    a.suggestion = None;
+    a.line.release(a.settings.text_stay);
+}
+
+/// Opens the currently proposed app: green flash, typed-word highlight, then
+/// the launch queue takes over.
+fn accept_suggestion(a: &mut App, now: Instant) -> Option<Keyword> {
+    let app = a.suggestion.clone()?;
+    let codes = a.matcher.codes();
+    let n = a.matcher.len();
+    for c in codes {
+        if let Some(&i) = a.index.get(&c) { a.vis[i].kw_at = Some(now); }
+    }
+    a.line.mark_keyword(n);
+    a.line.release(a.settings.text_stay);
+    end_session(a);
+    Some(app)
+}
+
+/// Background app discovery: scan the Start menu list now, then every few
+/// seconds, and tell the UI thread when the list changed.
+fn start_app_discovery(tx: std::sync::mpsc::Sender<Vec<Keyword>>) {
+    std::thread::spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut last: Option<Vec<Keyword>> = None;
+        let mut last_error: Option<String> = None;
+        loop {
+            match apps::installed() {
+                Ok(list) => {
+                    last_error = None;
+                    if last.as_ref() != Some(&list) {
+                        if tx.send(list.clone()).is_err() { break; }
+                        last = Some(list);
+                    }
+                }
+                Err(e) => {
+                    if last_error.as_deref() != Some(e.as_str()) {
+                        config::log(&format!("could not list installed apps: {e}"));
+                        last_error = Some(e);
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        }
+    });
+}
+
+/// Picks up app list updates on the UI thread and logs new or removed apps.
+fn receive_apps(a: &mut App) -> bool {
+    let mut updated = false;
+    while let Ok(list) = a.apps_rx.try_recv() {
+        let labels = |apps: &[Keyword]| apps.iter().map(|k| k.label.clone()).collect::<std::collections::BTreeSet<_>>();
+        if !a.apps_ready {
+            config::log(&format!("detected {} installed app{}", list.len(), if list.len() == 1 { "" } else { "s" }));
+            a.apps_ready = true;
+        } else {
+            let old = labels(&a.discovered);
+            let new = labels(&list);
+            for name in new.difference(&old) { config::log(&format!("new app detected: {name}")); }
+            for name in old.difference(&new) { config::log(&format!("app removed: {name}")); }
+        }
+        a.discovered = list;
+        refresh_suggestion(a);
+        updated = true;
+    }
+    updated
 }
 
 fn housekeeping() {
-    let need_wall = with_app(|a| {
-        reload_config(a);
+    let state = with_app(|a| {
+        let config_updated = reload_config(a);
+        let apps_updated = receive_apps(a);
         // key-up events can get lost (Win+L, UAC prompts): release what Windows no longer reports
         let now = Instant::now();
         let stuck: Vec<u32> = a.held.iter()
@@ -407,9 +527,18 @@ fn housekeeping() {
             a.held.remove(&c);
             if let Some(&i) = a.index.get(&c) { a.vis[i].held = false; a.vis[i].last_up = Some(now); }
         }
-        !a.paused && (a.wall.0.is_null() || !unsafe { IsWindow(Some(a.wall)) }.as_bool())
+        // Only a real idle pause ends the typing session. While keys keep
+        // coming, the suggestion and typed name stay on screen.
+        let idle = std::time::Duration::from_secs_f32(a.settings.text_stay.max(autocomplete::IDLE_SECONDS));
+        let expired = !a.matcher.is_empty() && a.matcher.expired(now, idle);
+        if expired { end_session(a); }
+        let need_wall = !a.paused && (a.wall.0.is_null() || !unsafe { IsWindow(Some(a.wall)) }.as_bool());
+        (need_wall, expired || config_updated || apps_updated)
     });
-    if need_wall == Some(true) { destroy_wall(); create_wall(); }
+    if let Some((need_wall, redraw)) = state {
+        if need_wall { destroy_wall(); create_wall(); }
+        if redraw { request_frame(); }
+    }
     if with_app(|a| a.busy) == Some(true) { request_frame(); }
 }
 
@@ -450,7 +579,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 match input::launch(&k.open) {
-                    Ok(()) => config::log(&format!("keyword '{}' -> {}", k.word.iter().collect::<String>(), k.label)),
+                    Ok(()) => config::log(&format!("opened '{}' -> {}", k.label, k.open)),
                     Err(e) => config::log(&format!("could not open {}: {e}", k.open)),
                 }
             }
@@ -714,7 +843,7 @@ fn screenshot(args: &[String]) {
         }
         _ => {}
     }
-    if let Err(e) = render::render_png(&path, width, height, &s, &keys, &vis, &mut line, now) {
+    if let Err(e) = render::render_png(&path, width, height, &s, &keys, &vis, &mut line, None, now) {
         eprintln!("screenshot failed: {e}");
     }
 }

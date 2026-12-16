@@ -1,13 +1,14 @@
 //! Drawing with cairo / Pango. Same proportions and timings as the Windows
 //! version (render.rs), so all versions look the same.
 
-use crate::config::{Color, Settings};
+use crate::config::{self, Color, Settings};
 use crate::layout::{Key, BOARD_H, BOARD_W};
 use crate::text::Line;
 use gtk::cairo;
 use gtk::pango;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::path::Path;
+use std::time::{Instant, UNIX_EPOCH};
 
 pub const KW_TIME: f32 = 1.1; // seconds the keyword colour stays on the keys
 
@@ -30,21 +31,68 @@ pub struct Renderer {
 
 fn src(cr: &cairo::Context, c: Color, a: f64) { cr.set_source_rgba(c.r, c.g, c.b, a); }
 
+#[link(name = "fontconfig")]
+unsafe extern "C" {
+    fn FcConfigAppFontAddFile(config: *mut std::ffi::c_void, file: *const std::ffi::c_char) -> i32;
+    fn FcFreeTypeQuery(file: *const std::ffi::c_char, id: u32, blanks: *mut std::ffi::c_void, count: *mut u32) -> *mut std::ffi::c_void;
+    fn FcPatternGetString(pattern: *mut std::ffi::c_void, object: *const std::ffi::c_char, n: i32, s: *mut *mut std::ffi::c_char) -> i32;
+    fn FcPatternDestroy(pattern: *mut std::ffi::c_void);
+}
+
+fn file_font_key(path: &Path) -> String {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos()).unwrap_or(0);
+    format!("file:{}:{mtime}", path.display())
+}
+
+fn font_key(setting: &str) -> String {
+    config::font_path(setting).map(|p| file_font_key(&p)).unwrap_or_else(|| format!("name:{setting}"))
+}
+
+/// Loads a font file into fontconfig and returns its family name.
+pub fn custom_font_family(path: &Path) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut count = 0u32;
+        let pat = FcFreeTypeQuery(cpath.as_ptr(), 0, std::ptr::null_mut(), &mut count);
+        if pat.is_null() { return None; }
+        let mut family_ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        let res = FcPatternGetString(pat, c"family".as_ptr(), 0, &mut family_ptr);
+        let family = if res == 0 && !family_ptr.is_null() {
+            Some(CStr::from_ptr(family_ptr).to_string_lossy().into_owned())
+        } else { None };
+        FcPatternDestroy(pat);
+        let family = family?;
+        if FcConfigAppFontAddFile(std::ptr::null_mut(), cpath.as_ptr()) == 0 { return None; }
+        Some(family)
+    }
+}
+
 impl Renderer {
-    /// The font to use: the setting, then the setting without its last words
-    /// ("OCR A Extended" -> "OCR A"), then common monospace fonts.
+    /// The font to use: a font file path, the setting, then the setting without
+    /// its last words ("OCR A Extended" -> "OCR A"), then common monospace fonts.
     fn family(&mut self, wanted: &str) -> String {
-        if let Some((w, f)) = &self.family { if w == wanted { return f.clone(); } }
+        let key = font_key(wanted);
+        if let Some((w, f)) = &self.family { if w == &key { return f.clone(); } }
         let map = pangocairo::FontMap::default();
-        let have: Vec<String> = pango::prelude::FontMapExt::list_families(&map).iter()
-            .map(|f| pango::prelude::FontFamilyExt::name(f).to_string()).collect();
-        let exists = |n: &str| have.iter().any(|h| h.eq_ignore_ascii_case(n));
-        let words: Vec<&str> = wanted.split_whitespace().collect();
-        let found = (1..=words.len()).rev().map(|n| words[..n].join(" "))
-            .chain(["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"].map(String::from))
-            .find(|n| exists(n))
-            .unwrap_or_else(|| "Monospace".into());
-        self.family = Some((wanted.to_string(), found.clone()));
+        let custom = config::font_path(wanted).and_then(|p| custom_font_family(&p));
+        let found = if let Some(f) = custom {
+            pango::prelude::FontMapExt::changed(&map);
+            f
+        } else {
+            let have: Vec<String> = pango::prelude::FontMapExt::list_families(&map).iter()
+                .map(|f| pango::prelude::FontFamilyExt::name(f).to_string()).collect();
+            let exists = |n: &str| have.iter().any(|h| h.eq_ignore_ascii_case(n));
+            let words: Vec<&str> = wanted.split_whitespace().collect();
+            (1..=words.len()).rev().map(|n| words[..n].join(" "))
+                .chain(["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Ubuntu Mono"].map(String::from))
+                .find(|n| exists(n))
+                .unwrap_or_else(|| "Monospace".into())
+        };
+        self.family = Some((key, found.clone()));
         self.widths.clear();
         found
     }
@@ -68,17 +116,24 @@ impl Renderer {
         w + spacing
     }
 
+    /// Width of a row of characters, including letter spacing.
+    fn row_width(&mut self, cr: &cairo::Context, family: &str, size: f64, chars: &[char]) -> f64 {
+        let spacing = 0.06 * size;
+        chars.iter().map(|&ch| self.advance(cr, family, size, ch, spacing)).sum()
+    }
+
     /// Draws one frame onto `cr`; the keyboard sits in `area`. Returns true
     /// while something is still animating.
     pub fn draw(&mut self, cr: &cairo::Context, s: &Settings, keys: &[Key], vis: &[KeyVis],
-                line: &mut Line, area: Area, now: Instant) -> bool {
+                line: &mut Line, suggestion: Option<&str>, area: Area, now: Instant) -> bool {
         let mut busy = false;
         src(cr, s.bg, 1.0);
         let _ = cr.paint();
 
         let line_h = 1.1 * s.text_size;
         let gap = 0.5;
-        let extra = if s.text_bar { line_h + gap } else { 0.0 };
+        // two rows: the suggested app on top, the typed text below it
+        let extra = if s.text_bar { 2.0 * (line_h + gap) } else { 0.0 };
         let (bw, bh) = (BOARD_W as f64, BOARD_H as f64);
         let u = (area.w * s.scale / bw).min(area.h * 0.85 / (bh + extra));
         let ox = area.x + (area.w - bw * u) / 2.0;
@@ -110,20 +165,29 @@ impl Renderer {
             let _ = cr.stroke();
         }
 
+        // suggested app name (top row) and typed text (bottom row)
+        busy |= line.tick(now);
         if s.text_bar && !line.letters.is_empty() {
-            busy |= line.tick(now);
-            let size = 0.8 * s.text_size * u;
-            let top = oy - (line_h + gap) * u;
+            let suggestion = suggestion.filter(|s| !s.is_empty());
+            let base_size = 0.8 * s.text_size * u;
+            let max_w = bw * u * 0.95;
+            let typed_top = oy - (line_h + gap) * u;
             let height = line_h * u;
             let family = self.family(&s.font);
-            let spacing = 0.06 * size;
-            loop {
-                let total: f64 = line.letters.iter().map(|l| self.advance(cr, &family, size, l.ch, spacing)).sum();
-                if total <= bw * u * 0.95 || line.letters.is_empty() { break; }
-                line.letters.remove(0);
+            let typed_chars: Vec<char> = line.letters.iter().map(|l| l.ch).collect();
+            let sugg_chars: Vec<char> = suggestion.unwrap_or("").chars().collect();
+
+            // Shrink both rows together until a long app name fits completely.
+            let mut size = base_size;
+            let widest = self.row_width(cr, &family, size, &typed_chars)
+                .max(self.row_width(cr, &family, size, &sugg_chars));
+            if widest > max_w && widest > 0.0 {
+                size = (size * max_w / widest * 0.99).max(0.5);
             }
+            let spacing = 0.06 * size;
+
             let parts: Vec<(char, f32, f32, bool)> = line.letters.iter()
-                .filter_map(|l| { let (op, wf) = l.state(now)?; Some((l.ch, op, wf, l.keyword)) }).collect();
+                .filter_map(|l| { let (op, wf) = l.state(now, line.held)?; Some((l.ch, op, wf, l.keyword)) }).collect();
             let widths: Vec<f64> = parts.iter().map(|p| self.advance(cr, &family, size, p.0, spacing) * p.2 as f64).collect();
             let mut x = ox + (bw * u - widths.iter().sum::<f64>()) / 2.0;
             for (p, w) in parts.iter().zip(&widths) {
@@ -133,14 +197,37 @@ impl Renderer {
                     let th = logical.height() as f64 / pango::SCALE as f64;
                     let (c, a) = if p.3 { (s.kw_color, 0.95) } else { (s.accent, 0.9) };
                     let _ = cr.save();
-                    cr.rectangle(x, top, *w, height);
+                    cr.rectangle(x, typed_top, *w, height);
                     cr.clip();
                     src(cr, c, a * p.1 as f64);
-                    cr.move_to(x, top + (height - th) / 2.0);
+                    cr.move_to(x, typed_top + (height - th) / 2.0);
                     pangocairo::functions::show_layout(cr, &l);
                     let _ = cr.restore();
                 }
                 x += w;
+            }
+
+            // The proposed app stays above the typed text for the whole
+            // typing session, even when the name is long.
+            if !sugg_chars.is_empty() {
+                let sugg_top = typed_top - (line_h + gap) * u;
+                let sw: Vec<f64> = sugg_chars.iter().map(|&ch| self.advance(cr, &family, size, ch, spacing)).collect();
+                let mut x = ox + (bw * u - sw.iter().sum::<f64>()) / 2.0;
+                src(cr, s.kw_color, 0.92);
+                for (&ch, w) in sugg_chars.iter().zip(&sw) {
+                    if *w > 0.0 {
+                        let l = Self::layout(cr, &family, size, ch);
+                        let (_, logical) = l.extents();
+                        let th = logical.height() as f64 / pango::SCALE as f64;
+                        let _ = cr.save();
+                        cr.rectangle(x, sugg_top, *w, height);
+                        cr.clip();
+                        cr.move_to(x, sugg_top + (height - th) / 2.0);
+                        pangocairo::functions::show_layout(cr, &l);
+                        let _ = cr.restore();
+                    }
+                    x += w;
+                }
             }
         }
         busy
@@ -186,12 +273,12 @@ fn round_poly(cr: &cairo::Context, pts: &[(f64, f64)], r: f64) {
 
 /// One still image as PNG (README screenshots, CI).
 pub fn render_png(path: &str, width: i32, height: i32, s: &Settings, keys: &[Key], vis: &[KeyVis],
-                  line: &mut Line, now: Instant) -> Result<(), String> {
+                  line: &mut Line, suggestion: Option<&str>, now: Instant) -> Result<(), String> {
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, width, height).map_err(|e| e.to_string())?;
     {
         let cr = cairo::Context::new(&surface).map_err(|e| e.to_string())?;
         let mut r = Renderer::default();
-        r.draw(&cr, s, keys, vis, line, Area { x: 0.0, y: 0.0, w: width as f64, h: height as f64 }, now);
+        r.draw(&cr, s, keys, vis, line, suggestion, Area { x: 0.0, y: 0.0, w: width as f64, h: height as f64 }, now);
     }
     let mut f = std::fs::File::create(path).map_err(|e| e.to_string())?;
     surface.write_to_png(&mut f).map_err(|e| e.to_string())

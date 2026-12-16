@@ -3,6 +3,7 @@
 // Coordinates are top-left based (the views are flipped).
 
 import AppKit
+import CoreText
 
 let keywordTime = 1.1   // seconds the keyword colour stays on the keys
 
@@ -14,12 +15,40 @@ struct KeyVis {
 
 final class Painter {
     private var fontCache: (String, CGFloat, NSFont)?
+    private var customFamilies: [String: String] = [:]
     private var widths: [Character: CGFloat] = [:]
 
-    /// The font by name or family; "OCR A Extended" also as "OCR A"; Menlo if missing.
+    private func fileKey(_ path: String) -> String {
+        let m = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+        return "file:\(path):\(m?.timeIntervalSince1970 ?? 0)"
+    }
+
+    private func fontKey(_ family: String) -> String {
+        guard let path = Paths.fontPath(family) else { return "name:\(family)" }
+        return fileKey(path)
+    }
+
+    /// Registers a font file for this process and returns its family name.
+    private func customFamily(_ path: String) -> String? {
+        let key = fileKey(path)
+        if let family = customFamilies[key] { return family }
+        let url = URL(fileURLWithPath: path)
+        var error: Unmanaged<CFError>?
+        _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, &error)
+        guard let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+              let first = descriptors.first,
+              let family = CTFontDescriptorCopyAttribute(first, kCTFontFamilyNameAttribute) as? String else { return nil }
+        customFamilies[key] = family
+        return family
+    }
+
+    /// The font by name, family or font file path; "OCR A Extended" also as
+    /// "OCR A"; Menlo if missing.
     private func font(_ family: String, _ size: CGFloat) -> NSFont {
-        if let c = fontCache, c.0 == family, c.1 == size { return c.2 }
-        let words = family.split(separator: " ").map(String.init)
+        let key = fontKey(family)
+        if let c = fontCache, c.0 == key, c.1 == size { return c.2 }
+        let lookup = Paths.fontPath(family).flatMap { customFamily($0) } ?? family
+        let words = lookup.split(separator: " ").map(String.init)
         var found: NSFont?
         var n = words.count
         while found == nil && n > 0 {
@@ -29,7 +58,7 @@ final class Painter {
             n -= 1
         }
         let f = found ?? NSFont(name: "Menlo", size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-        fontCache = (family, size, f)
+        fontCache = (key, size, f)
         widths = [:]
         return f
     }
@@ -37,7 +66,7 @@ final class Painter {
     /// Draws one frame into the current (flipped) graphics context. `area` is the
     /// part the keyboard is centred in. Returns true while something animates.
     func draw(_ cg: CGContext, s: Settings, keys: [Key], vis: [KeyVis], line: TextLine,
-              full: CGRect, area: CGRect, now: Double) -> Bool {
+              suggestion: String?, full: CGRect, area: CGRect, now: Double) -> Bool {
         var busy = false
         cg.setFillColor(s.bg.cg(1))
         cg.fill(full)
@@ -46,7 +75,8 @@ final class Painter {
         // geometry - same formulas as the other versions
         let lineH = 1.1 * s.textSize
         let gap: CGFloat = 0.5
-        let extra = s.textBar ? lineH + gap : 0
+        // two rows: the suggested app on top, the typed text below it
+        let extra = s.textBar ? 2 * (lineH + gap) : 0
         let u = min(area.width * s.scale / boardW, area.height * 0.85 / (boardH + extra))
         let ox = area.minX + (area.width - boardW * u) / 2
         let oy = area.minY + area.height * s.posY - (boardH + extra) * u / 2 + extra * u
@@ -86,42 +116,72 @@ final class Painter {
             cg.strokePath()
         }
 
-        // typed text, centred above the keyboard
+        // suggested app name (top row) and typed text (bottom row)
+        if line.tick(now) { busy = true }
         if s.textBar && !line.letters.isEmpty {
-            if line.tick(now) { busy = true }
-            let fontSize = 0.8 * s.textSize * u
-            let top = oy - (lineH + gap) * u
+            let baseSize = 0.8 * s.textSize * u
+            let maxW = boardW * u * 0.95
+            let typedTop = oy - (lineH + gap) * u
             let height = lineH * u
-            let f = font(s.font, fontSize)
-            let spacing = 0.06 * fontSize
-            func advance(_ c: Character) -> CGFloat {
+            let typedChars = line.letters.map { $0.ch }
+            let suggChars: [Character] = Array(suggestion ?? "")
+
+            // Shrink both rows together until a long app name fits completely.
+            var size = baseSize
+            var spacing = 0.06 * size
+            var f = font(s.font, size)
+            var widths: [Character: CGFloat] = [:]
+            func advance(_ c: Character, _ font: NSFont, _ spacing: CGFloat) -> CGFloat {
                 if let w = widths[c] { return w }
-                let w = (String(c) as NSString).size(withAttributes: [.font: f]).width + spacing
+                let w = (String(c) as NSString).size(withAttributes: [.font: font]).width + spacing
                 widths[c] = w
                 return w
             }
-            // longer than the keyboard: drop the oldest letters
-            while !line.letters.isEmpty && line.letters.reduce(0, { $0 + advance($1.ch) }) > boardW * u * 0.95 {
-                line.letters.removeFirst()
+            let widest = max(typedChars.reduce(0) { $0 + advance($1, f, spacing) },
+                             suggChars.reduce(0) { $0 + advance($1, f, spacing) })
+            if widest > maxW && widest > 0 {
+                size = max(size * maxW / widest * 0.99, 0.5)
+                spacing = 0.06 * size
+                f = font(s.font, size)
+                widths.removeAll()
             }
+
             let parts = line.letters.compactMap { l -> (Character, CGFloat, CGFloat, Bool)? in
-                guard let (op, wf) = l.state(now) else { return nil }
+                guard let (op, wf) = l.state(now, held: line.held) else { return nil }
                 return (l.ch, CGFloat(op), CGFloat(wf), l.keyword)
             }
-            let ws = parts.map { advance($0.0) * $0.2 }
+            let ws = parts.map { advance($0.0, f, spacing) * $0.2 }
             var x = ox + (boardW * u - ws.reduce(0, +)) / 2
             let textH = f.ascender - f.descender + f.leading
-            let y = top + (height - textH) / 2
+            let y = typedTop + (height - textH) / 2
             for (p, w) in zip(parts, ws) {
                 if p.1 > 0 && w > 0 {
                     let (c, a): (RGB, CGFloat) = p.3 ? (s.kwColor, 0.95) : (s.accent, 0.9)
                     cg.saveGState()
-                    cg.clip(to: CGRect(x: x, y: top, width: w, height: height))
+                    cg.clip(to: CGRect(x: x, y: typedTop, width: w, height: height))
                     (String(p.0) as NSString).draw(at: NSPoint(x: x, y: y),
                                                    withAttributes: [.font: f, .foregroundColor: c.ns(a * p.1)])
                     cg.restoreGState()
                 }
                 x += w
+            }
+
+            // The proposed app stays above the typed text for the whole
+            // typing session, even when the name is long.
+            if !suggChars.isEmpty {
+                let suggTop = typedTop - (lineH + gap) * u
+                let sws = suggChars.map { advance($0, f, spacing) }
+                var sx = ox + (boardW * u - sws.reduce(0, +)) / 2
+                for (ch, w) in zip(suggChars, sws) {
+                    if w > 0 {
+                        cg.saveGState()
+                        cg.clip(to: CGRect(x: sx, y: suggTop, width: w, height: height))
+                        (String(ch) as NSString).draw(at: NSPoint(x: sx, y: suggTop + (height - textH) / 2),
+                                                       withAttributes: [.font: f, .foregroundColor: s.kwColor.ns(0.92)])
+                        cg.restoreGState()
+                    }
+                    sx += w
+                }
             }
         }
         return busy
@@ -188,7 +248,7 @@ func renderPNG(path: String, scene: String, kind: LayoutKind, width: Int, height
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = flipped
     let full = CGRect(x: 0, y: 0, width: width, height: height)
-    _ = Painter().draw(cg, s: s, keys: keys, vis: vis, line: line, full: full, area: full, now: now)
+    _ = Painter().draw(cg, s: s, keys: keys, vis: vis, line: line, suggestion: nil, full: full, area: full, now: now)
     NSGraphicsContext.restoreGraphicsState()
     guard let png = rep.representation(using: .png, properties: [:]) else { return false }
     return (try? png.write(to: URL(fileURLWithPath: path))) != nil

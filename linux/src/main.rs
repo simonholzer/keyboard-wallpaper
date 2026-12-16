@@ -6,10 +6,13 @@
 //! (KDE Plasma, Sway, Hyprland, ... - any compositor with wlr-layer-shell), on
 //! X11 (and GNOME, through XWayland) a window of the "desktop" type.
 
+#[path = "../../src/autocomplete.rs"]
+mod autocomplete;
 #[path = "../../src/layout.rs"]
 mod layout;
 #[path = "../../src/text.rs"]
 mod text;
+mod apps;
 mod config;
 mod draw;
 mod keys;
@@ -65,6 +68,10 @@ struct App {
     index: HashMap<u32, usize>,
     line: text::Line,
     matcher: Matcher,
+    suggestion: Option<Keyword>,
+    discovered: Vec<Keyword>,
+    apps_rx: std::sync::mpsc::Receiver<Vec<Keyword>>,
+    apps_ready: bool,
     im: gtk::IMContextSimple,
     focused: bool,
     paused: bool,
@@ -120,16 +127,19 @@ fn main() {
 
     let im = gtk::IMContextSimple::new();
     im.connect_commit(|_, s| COMMITTED.with(|c| c.borrow_mut().push_str(s)));
+    let (apps_tx, apps_rx) = std::sync::mpsc::channel();
     let mut app = App {
         wins: Vec::new(), layer_shell, renderer: Renderer::default(),
         settings: Settings::default(), settings_file: Watched::new(config::settings_path()),
         keywords: Vec::new(), keywords_file: Watched::new(config::keywords_path()),
         layout_kind: layout::Kind::Iso, keys: Vec::new(), vis: Vec::new(), index: HashMap::new(),
-        line: text::Line::default(), matcher: Matcher::default(), im,
+        line: text::Line::default(), matcher: Matcher::default(),
+        suggestion: None, discovered: Vec::new(), apps_rx, apps_ready: false, im,
         focused: false, paused: false, busy: false, animating: false, tray: None,
     };
     reload_config(&mut app);
     APP.with(|a| *a.borrow_mut() = Some(app));
+    start_app_discovery(apps_tx);
     build_windows();
 
     if let Some(d) = gdk::Display::default() {
@@ -241,7 +251,8 @@ fn draw_window(area: &gtk::DrawingArea, cr: &gtk::cairo::Context, primary: bool)
     with_app(|a| {
         let (w, h) = (area.allocated_width() as f64, area.allocated_height() as f64);
         if primary {
-            a.busy = a.renderer.draw(cr, &a.settings, &a.keys, &a.vis, &mut a.line, Area { x: 0.0, y: 0.0, w, h }, Instant::now());
+            let suggestion = a.suggestion.as_ref().map(|k| k.label.as_str());
+            a.busy = a.renderer.draw(cr, &a.settings, &a.keys, &a.vis, &mut a.line, suggestion, Area { x: 0.0, y: 0.0, w, h }, Instant::now());
             if a.busy { start_animation(a); }
         } else {
             let c = a.settings.bg;
@@ -291,11 +302,11 @@ fn on_key(ev: u16, down: bool) {
 fn set_focus(on: bool) {
     with_app(|a| {
         a.focused = on;
-        if on { a.im.focus_in(); } else { a.im.focus_out(); a.matcher.reset(); }
+        if on { a.im.focus_in(); } else { a.im.focus_out(); end_session(a); }
     });
 }
 
-/// A key press while the desktop has the focus: text and keywords.
+/// A key press while the desktop has the focus: text, autocomplete and keywords.
 fn on_gtk_key(e: &gdk::EventKey, down: bool) {
     let ev = e.hardware_keycode().saturating_sub(8);
     on_key(ev, down);
@@ -303,6 +314,10 @@ fn on_gtk_key(e: &gdk::EventKey, down: bool) {
     let launch = with_app(|a| {
         use gdk::keys::constants as k;
         let kv = e.keyval();
+        // Tab or Return opens the proposed app. Space keeps typing a long name.
+        if kv == k::Tab || kv == k::Return || kv == k::KP_Enter {
+            if let Some(app) = accept_suggestion(a) { return Some(app); }
+        }
         let shortcut = e.state().intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::MOD1_MASK
             | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK);
         let typed = if kv == k::BackSpace { Some(Typed::Backspace) }
@@ -318,20 +333,36 @@ fn on_gtk_key(e: &gdk::EventKey, down: bool) {
             };
         let typed = typed?;
         match &typed {
-            Typed::Text(s) => a.line.push(s, a.settings.text_stay),
-            Typed::Backspace => a.line.backspace(),
-            Typed::Clear => a.line.clear(),
+            Typed::Text(s) => {
+                // A new session must not revive letters that were fading out.
+                if a.matcher.is_empty() && !a.line.held { a.line.discard(); }
+                a.line.push(s, a.settings.text_stay);
+                a.line.hold();
+            }
+            Typed::Backspace => {
+                a.line.backspace();
+                a.line.hold();
+            }
+            Typed::Clear => { a.line.clear(); }
         }
         let code = keys::layout_code(ev);
-        let hit = a.matcher.feed(&typed, code, &a.keywords)?;
-        let now = Instant::now();
-        for c in &hit.codes { if let Some(&i) = a.index.get(c) { a.vis[i].kw_at = Some(now); } }
-        a.line.mark_keyword(hit.keyword.word.len());
-        Some(hit.keyword)
+        if let Some(hit) = a.matcher.feed(&typed, code, &a.keywords) {
+            let now = Instant::now();
+            for c in &hit.codes { if let Some(&i) = a.index.get(c) { a.vis[i].kw_at = Some(now); } }
+            a.line.mark_keyword(hit.keyword.word.len());
+            a.line.release(a.settings.text_stay);
+            a.suggestion = None;
+            return Some(hit.keyword);
+        }
+        if a.matcher.is_empty() && matches!(typed, Typed::Backspace) {
+            a.line.release(a.settings.text_stay);
+        }
+        refresh_suggestion(a);
+        None
     }).flatten();
     if let Some(k) = launch {
         match launch_target(&k.open) {
-            Ok(()) => config::log(&format!("keyword '{}' -> {}", k.word.iter().collect::<String>(), k.label)),
+            Ok(()) => config::log(&format!("opened '{}' -> {}", k.label, k.open)),
             Err(e) => config::log(&format!("could not open {}: {e}", k.open)),
         }
     }
@@ -340,28 +371,40 @@ fn on_gtk_key(e: &gdk::EventKey, down: bool) {
 
 pub enum Typed { Text(String), Backspace, Clear }
 
-/// Remembers what was typed on the desktop and finds keywords in it.
+const MAX_INPUT: usize = 80;
+
+/// Remembers what was typed on the desktop, finds manual keywords in it and
+/// feeds autocomplete. The state ends only on launch, clear, focus loss or
+/// after an idle pause.
 #[derive(Default)]
 pub struct Matcher { typed: Vec<(char, u32)>, last: Option<Instant> }
 pub struct Hit { pub keyword: Keyword, pub codes: Vec<u32> }
 
 impl Matcher {
-    pub fn reset(&mut self) { self.typed.clear(); }
+    pub fn reset(&mut self) { self.typed.clear(); self.last = None; }
+    pub fn is_empty(&self) -> bool { self.typed.is_empty() }
+    pub fn count(&self) -> usize { self.typed.len() }
+    pub fn codes(&self) -> Vec<u32> { self.typed.iter().map(|p| p.1).collect() }
+    pub fn text(&self) -> String { self.typed.iter().map(|p| p.0).collect() }
+
+    /// True after `idle` without a key press.
+    pub fn expired(&self, now: Instant, idle: Duration) -> bool {
+        self.last.is_some_and(|last| now.saturating_duration_since(last) > idle)
+    }
+
     pub fn feed(&mut self, t: &Typed, code: u32, keywords: &[Keyword]) -> Option<Hit> {
-        let now = Instant::now();
-        if self.last.is_some_and(|l| now - l > Duration::from_secs(5)) { self.typed.clear(); }
-        self.last = Some(now);
         match t {
             Typed::Text(s) => for c in s.chars().flat_map(char::to_lowercase) { self.typed.push((c, code)) },
             Typed::Backspace => { self.typed.pop(); }
-            Typed::Clear => self.typed.clear(),
+            Typed::Clear => { self.typed.clear(); }
         }
-        if self.typed.len() > 40 { self.typed.drain(..self.typed.len() - 40); }
+        if self.typed.len() > MAX_INPUT { self.typed.drain(..self.typed.len() - MAX_INPUT); }
+        self.last = if self.typed.is_empty() { None } else { Some(Instant::now()) };
         for kw in keywords {
             let n = kw.word.len();
             if self.typed.len() >= n && self.typed[self.typed.len() - n..].iter().map(|p| p.0).eq(kw.word.iter().copied()) {
                 let codes = self.typed[self.typed.len() - n..].iter().map(|p| p.1).collect();
-                self.typed.clear();
+                self.reset();
                 return Some(Hit { keyword: kw.clone(), codes });
             }
         }
@@ -418,10 +461,11 @@ fn detect_layout() -> layout::Kind {
     if first == "us" || (first.is_empty() && std::env::var("LANG").is_ok_and(|l| l.starts_with("en_US"))) { layout::Kind::Ansi } else { layout::Kind::Iso }
 }
 
-fn reload_config(a: &mut App) {
+fn reload_config(a: &mut App) -> bool {
+    let mut changed = false;
     if let Some(text) = a.settings_file.changed() {
         match config::parse_settings(&text) {
-            Ok(s) => { a.settings = s; config::log("settings loaded"); }
+            Ok(s) => { a.settings = s; changed = true; config::log("settings loaded"); }
             Err(e) => config::log(&format!("settings.json has an error, keeping the old settings: {e}")),
         }
         let kind = match a.settings.layout.as_str() { "iso" => layout::Kind::Iso, "ansi" => layout::Kind::Ansi, _ => detect_layout() };
@@ -438,13 +482,95 @@ fn reload_config(a: &mut App) {
             Ok(k) => {
                 config::log(&format!("keywords loaded: {}", k.iter().map(|k| k.word.iter().collect::<String>()).collect::<Vec<_>>().join(", ")));
                 a.keywords = k;
+                changed = true;
             }
             Err(e) => config::log(&format!("keywords.json has an error, keeping the old keywords: {e}")),
         }
     }
+    if changed { refresh_suggestion(a); }
+    changed
 }
 
-fn housekeeping() { with_app(reload_config); }
+fn refresh_suggestion(a: &mut App) {
+    // With the text bar hidden there is nothing to show, so do not accept a
+    // suggestion that the user cannot see either.
+    a.suggestion = if a.settings.text_bar {
+        autocomplete::top_suggestion(&a.matcher.text(), &a.keywords, &a.discovered)
+    } else {
+        None
+    };
+}
+
+fn end_session(a: &mut App) {
+    a.matcher.reset();
+    a.suggestion = None;
+    a.line.release(a.settings.text_stay);
+}
+
+/// Opens the currently proposed app: green flash, typed-word highlight, then launch.
+fn accept_suggestion(a: &mut App) -> Option<Keyword> {
+    let app = a.suggestion.clone()?;
+    let now = Instant::now();
+    for c in a.matcher.codes() {
+        if let Some(&i) = a.index.get(&c) { a.vis[i].kw_at = Some(now); }
+    }
+    a.line.mark_keyword(a.matcher.count());
+    a.line.release(a.settings.text_stay);
+    end_session(a);
+    Some(app)
+}
+
+/// Background app discovery: scan the application folders now, then every few
+/// seconds, and tell the UI thread when the list changed.
+fn start_app_discovery(tx: std::sync::mpsc::Sender<Vec<Keyword>>) {
+    std::thread::spawn(move || {
+        let mut last: Option<Vec<Keyword>> = None;
+        loop {
+            let list = apps::installed();
+            if last.as_ref() != Some(&list) {
+                if tx.send(list.clone()).is_err() { break; }
+                last = Some(list);
+            }
+            std::thread::sleep(Duration::from_secs(4));
+        }
+    });
+}
+
+/// Picks up app list updates on the GTK thread and logs new or removed apps.
+fn receive_apps(a: &mut App) -> bool {
+    let mut updated = false;
+    while let Ok(list) = a.apps_rx.try_recv() {
+        let labels = |apps: &[Keyword]| apps.iter().map(|k| k.label.clone()).collect::<std::collections::BTreeSet<_>>();
+        if !a.apps_ready {
+            config::log(&format!("detected {} installed app{}", list.len(), if list.len() == 1 { "" } else { "s" }));
+            a.apps_ready = true;
+        } else {
+            let old = labels(&a.discovered);
+            let new = labels(&list);
+            for name in new.difference(&old) { config::log(&format!("new app detected: {name}")); }
+            for name in old.difference(&new) { config::log(&format!("app removed: {name}")); }
+        }
+        a.discovered = list;
+        refresh_suggestion(a);
+        updated = true;
+    }
+    updated
+}
+
+fn housekeeping() {
+    let changed = with_app(|a| {
+        let config_updated = reload_config(a);
+        let apps_updated = receive_apps(a);
+        let now = Instant::now();
+        // Only a real idle pause ends the typing session. While keys keep
+        // coming, the suggestion and typed name stay on screen.
+        let idle = Duration::from_secs_f32(a.settings.text_stay.max(autocomplete::IDLE_SECONDS));
+        let expired = !a.matcher.is_empty() && a.matcher.expired(now, idle);
+        if expired { end_session(a); }
+        expired || config_updated || apps_updated
+    });
+    if changed == Some(true) { request_frame(); }
+}
 
 fn start_tray() {
     use ksni::blocking::TrayMethods;
@@ -553,7 +679,7 @@ fn screenshot(args: &[String]) {
         }
         _ => {}
     }
-    match draw::render_png(&path, width, height, &s, &keys, &vis, &mut line, now) {
+    match draw::render_png(&path, width, height, &s, &keys, &vis, &mut line, None, now) {
         Ok(()) => println!("saved {path}"),
         Err(e) => { eprintln!("screenshot failed: {e}"); std::process::exit(1); }
     }
@@ -578,12 +704,38 @@ fn selftest() -> i32 {
     check(kw.as_ref().is_ok_and(|k| k.len() == 3), "default keywords parse");
     check(config::parse_settings(config::DEFAULT_SETTINGS).is_ok_and(|s| s.font == "OCR A Extended"), "default settings parse");
     check(config::parse_settings("\u{feff}{}").is_ok(), "settings with BOM parse");
+    let custom_font = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf";
+    if std::path::Path::new(custom_font).exists() {
+        check(draw::custom_font_family(std::path::Path::new(custom_font)).is_some(), "custom font loads");
+    }
     let mut m = Matcher::default();
     let kws = kw.unwrap_or_default();
     let mut hit = None;
     for c in "xxfiles".chars() { if let Some(h) = m.feed(&Typed::Text(c.to_string()), 0, &kws) { hit = Some(h.keyword.label); } }
     check(hit.as_deref() == Some("Files"), "keyword found in typed text");
     check(expand("~/x").ends_with("/x") && !expand("~/x").starts_with('~'), "~ expands");
+
+    let apps = vec![
+        config::Keyword { word: "visualstudiocode".chars().collect(), label: "Visual Studio Code".into(), open: "code.desktop".into() },
+        config::Keyword { word: "googlechrome".chars().collect(), label: "Google Chrome".into(), open: "google-chrome.desktop".into() },
+    ];
+    let top = |typed: &str| autocomplete::top_suggestion(typed, &[], &apps).map(|k| k.label);
+    check(top("visual st").as_deref() == Some("Visual Studio Code"), "autocomplete with spaces");
+    check(top("visual studio code").as_deref() == Some("Visual Studio Code"), "autocomplete full long name");
+    check(top("chr").as_deref() == Some("Google Chrome"), "autocomplete later word");
+    check(top("open visual st").as_deref() == Some("Visual Studio Code"), "autocomplete ignores text before the app");
+    let mut typing = Matcher::default();
+    for c in "visual studio code".chars() { typing.feed(&Typed::Text(c.to_string()), 0, &[]); }
+    check(typing.count() == 18 && top(&typing.text()).as_deref() == Some("Visual Studio Code"), "autocomplete suggestion stays while typing");
+    check(!typing.expired(Instant::now(), Duration::from_secs_f32(autocomplete::IDLE_SECONDS)), "typing session alive while typing");
+    check(typing.expired(Instant::now() + Duration::from_secs(6), Duration::from_secs_f32(autocomplete::IDLE_SECONDS)), "typing session expires after idle");
+    let mut held_line = text::Line::default();
+    held_line.push("long app name", 0.01);
+    held_line.hold();
+    check(!held_line.tick(Instant::now() + Duration::from_secs(100)) && held_line.letters.len() == 13, "typed line held while typing");
+    held_line.release(0.01);
+    check(!held_line.tick(Instant::now() + Duration::from_secs(100)) && held_line.letters.is_empty(), "held line fades after release");
+    check(apps::parse_desktop_entry("[Desktop Entry]\nType=Application\nName=Test\nExec=test", "test.desktop").is_some(), "desktop entry parses");
     let (png, argb) = draw::icon(32, false);
     check(png.starts_with(b"\x89PNG") && argb.len() == 32 * 32 * 4, "icon renders");
     if ok { 0 } else { 1 }

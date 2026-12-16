@@ -49,29 +49,45 @@ final class Translator {
     }
 }
 
-/// Remembers what was typed on the desktop and finds keywords in it.
+/// Remembers what was typed on the desktop, finds manual keywords in it and
+/// feeds autocomplete. The state ends only on launch, clear, focus loss or
+/// after an idle pause.
 final class Matcher {
     private var typed: [(Character, UInt16)] = []
     private var last: Double?
+    private let maxInput = 80
 
-    func reset() { typed.removeAll() }
+    var isEmpty: Bool { typed.isEmpty }
+    var count: Int { typed.count }
+    var codes: [UInt16] { typed.map { $0.1 } }
+    var text: String { String(typed.map { $0.0 }) }
+
+    func reset() {
+        typed.removeAll()
+        last = nil
+    }
+
+    /// True after `idle` without a key press.
+    func expired(now: Double, idle: Double) -> Bool {
+        guard let last else { return false }
+        return now - last > idle
+    }
 
     func feed(_ t: Typed, code: UInt16, keywords: [Keyword], now: Double) -> (Keyword, [UInt16])? {
-        if let l = last, now - l > 5 { typed.removeAll() }
-        last = now
         switch t {
         case .text(let s): for c in s.lowercased() { typed.append((c, code)) }
         case .backspace: if !typed.isEmpty { typed.removeLast() }
         case .clear: typed.removeAll()
         }
-        if typed.count > 40 { typed.removeFirst(typed.count - 40) }
+        if typed.count > maxInput { typed.removeFirst(typed.count - maxInput) }
+        last = typed.isEmpty ? nil : now
         for kw in keywords {
             let n = kw.word.count
             guard typed.count >= n else { continue }
             let tail = typed.suffix(n)
             if tail.map({ $0.0 }) == kw.word {
                 let codes = tail.map { $0.1 }
-                typed.removeAll()
+                reset()
                 return (kw, codes)
             }
         }

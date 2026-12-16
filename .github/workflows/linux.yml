@@ -2,7 +2,7 @@ name: Linux build
 
 on:
   push:
-    paths: ["linux/**", "src/layout.rs", "src/text.rs", ".github/workflows/linux.yml"]
+    paths: ["linux/**", "src/autocomplete.rs", "src/layout.rs", "src/text.rs", ".github/workflows/linux.yml"]
   workflow_dispatch:
 
 jobs:
@@ -17,6 +17,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libgtk-3-dev libgtk-layer-shell-dev xvfb openbox xdotool imagemagick fonts-dejavu-core
           rustup update stable
+
+      - name: Test
+        working-directory: linux
+        run: cargo test
 
       - name: Build
         working-directory: linux

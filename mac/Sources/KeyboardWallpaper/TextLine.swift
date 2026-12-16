@@ -10,13 +10,15 @@ let clearTime = 0.3   // Return / Esc: everything goes quickly
 
 struct Letter {
     let ch: Character
-    let born: Double
+    var born: Double
     var delay: Double
     var dur: Double
     var keyword = false
 
     /// (opacity, width factor), or nil once it is gone.
-    func state(_ now: Double) -> (Double, Double)? {
+    /// `held` keeps the whole line solid while the user is still typing.
+    func state(_ now: Double, held: Bool = false) -> (Double, Double)? {
+        if held { return (1, 1) }
         let t = (now - born - delay) / dur
         if t <= 0 { return (1, 1) }
         if t >= 1 { return nil }
@@ -27,13 +29,34 @@ struct Letter {
 
 final class TextLine {
     var letters: [Letter] = []
+    /// While held, nothing fades or disappears: the user is still typing.
+    var held = false
 
     func push(_ s: String, stay: Double, now: Double) {
         for ch in s { letters.append(Letter(ch: ch, born: now, delay: stay, dur: fadeTime)) }
     }
+    func hold() { held = true }
+    /// Starts the normal fade after the typing session ends.
+    func release(stay: Double, now: Double) {
+        guard held else { return }
+        held = false
+        for i in letters.indices { letters[i].born = now; letters[i].delay = stay; letters[i].dur = fadeTime }
+    }
+    /// Throws away old fading letters when a fresh typing session starts.
+    func discard() {
+        letters.removeAll()
+        held = false
+    }
     func backspace() { if !letters.isEmpty { letters.removeLast() } }
     func clear() {
-        for i in letters.indices { letters[i].delay = 0; letters[i].dur = clearTime }
+        held = false
+        let t = ProcessInfo.processInfo.systemUptime
+        for i in letters.indices {
+            letters[i].born = t
+            letters[i].delay = 0
+            letters[i].dur = clearTime
+            letters[i].keyword = false
+        }
     }
     /// Colours the last `n` letters (a recognised keyword).
     func markKeyword(_ n: Int) {
@@ -41,6 +64,7 @@ final class TextLine {
     }
     /// Drops finished letters; true while something is still animating.
     func tick(_ now: Double) -> Bool {
+        if held { return false }
         letters.removeAll { $0.state(now) == nil }
         return !letters.isEmpty
     }

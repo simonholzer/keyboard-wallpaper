@@ -40,6 +40,11 @@ if args.count > 1 && args[1] == "--selftest" {
     check(kw?.count == 4, "default keywords parse")
     let st = try? Settings.parse(defaultSettings.data(using: .utf8)!)
     check(st?.font == "OCR A Extended" && st?.scale == 0.6, "default settings parse")
+    let tmpFont = FileManager.default.temporaryDirectory.appendingPathComponent("kw-font-test.ttf").path
+    _ = FileManager.default.createFile(atPath: tmpFont, contents: Data())
+    check(Paths.fontPath(tmpFont) == tmpFont, "custom font path resolves")
+    check(Paths.fontPath("Menlo") == nil, "font name is not a path")
+    try? FileManager.default.removeItem(atPath: tmpFont)
     let shown = DesktopFocus.shownWindows()
     for w in shown { print("info   window: \(w.owner) layer \(w.layer) \(Int(w.width))x\(Int(w.height))") }
     print("info front app: \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "none"); desktop focus: \(DesktopFocus().active), \(shown.count) windows on screen (\(shown.filter { $0.layer == 0 }.count) app windows)")
@@ -49,6 +54,26 @@ if args.count > 1 && args[1] == "--selftest" {
         if let r = m.feed(.text(String(c)), code: 0, keywords: kw ?? [], now: 0) { hit = String(r.0.word) }
     }
     check(hit == "claude", "keyword matching")
+
+    let apps = [
+        Keyword(word: Array("visualstudiocode"), label: "Visual Studio Code", open: "/Applications/Visual Studio Code.app"),
+        Keyword(word: Array("googlechrome"), label: "Google Chrome", open: "/Applications/Google Chrome.app")
+    ]
+    check(topSuggestion(typed: "visual st", keywords: [], apps: apps)?.label == "Visual Studio Code", "autocomplete with spaces")
+    check(topSuggestion(typed: "visual studio code", keywords: [], apps: apps)?.label == "Visual Studio Code", "full long name still matches")
+    check(topSuggestion(typed: "chr", keywords: [], apps: apps)?.label == "Google Chrome", "autocomplete later word")
+    check(topSuggestion(typed: "open visual st", keywords: [], apps: apps)?.label == "Visual Studio Code", "autocomplete ignores text before the app")
+    let typing = Matcher()
+    for c in "visual studio code" { typing.feed(.text(String(c)), code: 0, keywords: [], now: 100) }
+    check(topSuggestion(typed: typing.text, keywords: [], apps: apps)?.label == "Visual Studio Code", "typing session keeps the suggestion")
+    check(!typing.expired(now: 104, idle: typingIdleSeconds), "typing session survives while typing")
+    check(typing.expired(now: 110, idle: typingIdleSeconds), "typing session expires after idle")
+    typing.feed(.backspace, code: 0, keywords: [], now: 111)
+    check(typing.text == "visual studio cod", "backspace edits the typed text")
+    let line = TextLine()
+    line.push("long app name", stay: 0.01, now: 0)
+    line.hold()
+    check(!line.tick(100) && line.letters.count == 13, "typed line stays while held")
     exit(ok ? 0 : 1)
 }
 

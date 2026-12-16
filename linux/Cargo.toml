@@ -1,6 +1,6 @@
 [package]
 name = "keyboard-wallpaper-linux"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 description = "A live desktop wallpaper that shows a keyboard outline and lights up the keys you press (Linux)"
 license = "MIT"

@@ -90,6 +90,18 @@ enum Paths {
     static var keywords: URL { dir.appendingPathComponent("keywords.json") }
     static var log: URL { dir.appendingPathComponent("log.txt") }
 
+    /// Resolves the `font` setting to a font file. Absolute paths are used as-is;
+    /// relative paths are relative to the settings folder.
+    static func fontPath(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return nil }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        let url = expanded.hasPrefix("/") ? URL(fileURLWithPath: expanded) : dir.appendingPathComponent(expanded)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else { return nil }
+        return url.path
+    }
+
     static func ensureFiles() {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if !FileManager.default.fileExists(atPath: settings.path) {
@@ -103,7 +115,7 @@ enum Paths {
 
 let defaultSettings = """
 {
-  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US).",
+  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US). font: an installed font name or a path to a .ttf/.otf/.ttc file (relative paths use this folder).",
   "keyColor": "#EDEDF2",
   "keywordColor": "#66D999",
   "outlineColor": "#FFFFFF",
