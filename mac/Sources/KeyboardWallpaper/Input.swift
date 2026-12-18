@@ -81,11 +81,13 @@ final class Matcher {
 
 /// macOS has no "desktop window has the focus" flag. The desktop counts as
 /// focused
-/// - after a click on an empty desktop spot (until another app comes to the
-///   front, a Finder window is clicked or a Command shortcut is used), or
-/// - when Finder is in front and none of its windows is on screen, or
-/// - when no app window is on screen at all (everything closed or minimized) -
-///   whatever app is in front then has nothing to type into.
+/// - when no app window is on screen at all (everything closed or minimized,
+///   Show Desktop, an empty Space) - whatever app is in front, or
+/// - when Finder is in front and tells (Accessibility) that its desktop has
+///   the focus - however you got there (click, Space swipe, Command-Tab), or
+/// - without Accessibility: after a click on an empty desktop spot (until
+///   another app comes to the front, a Finder window is clicked or a Command
+///   shortcut is used), or when Finder is in front with none of its windows shown.
 /// Never while Spotlight is open.
 final class DesktopFocus {
     var clicked = false
@@ -96,8 +98,14 @@ final class DesktopFocus {
         if shown.contains(where: { $0.owner == "Spotlight" && $0.layer > 0 && $0.width > 200 && $0.height > 40 }) { return false }
         let front = NSWorkspace.shared.frontmostApplication
         let anyAppWindow = shown.contains { $0.layer == 0 }
-        if front?.bundleIdentifier == "com.apple.finder" {
-            return clicked || !shown.contains { $0.layer == 0 && $0.pid == front?.processIdentifier }
+        // nothing but the desktop is visible (Show Desktop, empty Space, all
+        // minimized): whichever app is in front - even Finder, whose focus may
+        // still be on a window pushed off screen - typing belongs to the desktop
+        if !anyAppWindow && !shown.contains(where: { $0.pid == front?.processIdentifier && $0.layer < 20 }) { return true }
+        if let front, front.bundleIdentifier == "com.apple.finder" {
+            // Finder knows best: its focused "window" is the desktop itself
+            if let onDesktop = DesktopFocus.finderFocusesDesktop(front.processIdentifier) { return onDesktop }
+            return clicked || !shown.contains { $0.layer == 0 && $0.pid == front.processIdentifier }
         }
         guard let front else { return !anyAppWindow }
         // its panels (layer 1-19) could take typing; menu bar items and the like (20+) can't
@@ -120,8 +128,58 @@ final class DesktopFocus {
             if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a == 0 { return nil }
             guard let b = w[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: b), r.width > 2, r.height > 2 else { return nil }
+            // Show Desktop pushes windows to the screen edge instead of hiding them
+            guard isVisible(r) else { return nil }
             return Shown(pid: pid, layer: layer, owner: w[kCGWindowOwnerName as String] as? String ?? "", width: r.width, height: r.height)
         }
+    }
+
+    /// Whether Finder's focus is on the desktop (subrole AXDesktop) rather than
+    /// one of its windows. nil without the Accessibility permission.
+    static func finderFocusesDesktop(_ pid: pid_t) -> Bool? {
+        guard AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        func subrole(_ attribute: String) -> String? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, attribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            var sub: CFTypeRef?
+            AXUIElementCopyAttributeValue(value as! AXUIElement, kAXSubroleAttribute as CFString, &sub)
+            return (sub as? String) ?? ""
+        }
+        if let window = subrole(kAXFocusedWindowAttribute) { return window == "AXDesktop" }
+        if let element = subrole(kAXFocusedUIElementAttribute) { return element == "AXDesktop" }
+        return nil
+    }
+
+    /// At least 40 x 40 points of the rectangle are on a display.
+    static func isVisible(_ r: CGRect) -> Bool {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return true }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return true }
+        return ids.prefix(Int(count)).contains { id in
+            let v = r.intersection(CGDisplayBounds(id))
+            return !v.isNull && v.width >= 40 && v.height >= 40
+        }
+    }
+
+    private static func isScreenSized(_ r: CGRect) -> Bool {
+        NSScreen.screens.contains { r.width >= $0.frame.width - 1 && r.height >= $0.frame.height - 1 }
+    }
+
+    /// Whether the UI element under the point belongs to the process. Without
+    /// the Accessibility permission this can't be checked: assume it doesn't.
+    private static func hitsProcess(_ pid: pid_t, at p: CGPoint) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.1)
+        var element: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &element) == .success,
+              let element else { return false }
+        var owner: pid_t = 0
+        return AXUIElementGetPid(element, &owner) == .success && owner == pid
     }
 
     func appActivated(_ app: NSRunningApplication?) {
@@ -143,6 +201,9 @@ final class DesktopFocus {
             let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
             if pid == me || layer < 0 { return true }   // our wallpaper or the desktop layers
             if layer == 0 { return false }              // a normal window
+            // the Dock (and other overlays) report a transparent window as big
+            // as the whole screen: only count it when the click really hits it
+            if isScreenSized(rect) && !hitsProcess(pid, at: p) { continue }
             return nil                                   // menu bar, Dock, panels
         }
         return true

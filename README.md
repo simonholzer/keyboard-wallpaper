@@ -18,7 +18,7 @@ One small program. No browser engine, no Wallpaper Engine, no admin rights neede
 - **Typed text** floats above the keyboard and fades letter by letter, so there's never much on screen. It only appears while you're on the desktop (the desktop has the focus, or nothing but the desktop is on screen), never while you type in an app.
 - **Keywords**: type `chrome`, `notes`, `files`, ... on the desktop and that app opens and comes to the front, even if it was already running or minimized. The word and its keys flash green. You can add your own.
 - **European (ISO) and US (ANSI) layouts**, picked from your keyboard language.
-- **Sits behind your desktop icons** like a normal wallpaper and works with multiple monitors and display scaling.
+- **Sits behind your desktop icons** like a normal wallpaper and works with display scaling. With several monitors it uses the main one; the others keep their picture (or get the plain background, with `allScreens`).
 - **Pauses itself** while a game or video runs in full screen.
 - **Windows key shows the desktop** (optional): press it on its own and your windows get out of the way, so you can type a keyword right away. Press it again to get them back.
 - Changes to the settings apply as soon as you save the file.
@@ -68,6 +68,7 @@ Right-click the tray icon:
 | `verticalPosition` | `50` | 0 = top, 100 = bottom |
 | `layout` | `auto` | `auto`, `iso` (European, tall Enter) or `ansi` (US) |
 | `pauseInFullscreen` | `true` | Stop drawing while a full-screen app runs |
+| `allScreens` | `false` | Several monitors: `false` = only the main screen gets this wallpaper, the others keep their normal picture. `true` = all screens get the background colour, the keyboard stays on the main screen |
 | `winKeyShowsDesktop` | `false` | `true`: pressing the Windows key on its own shows the desktop (like `Win + D`) instead of opening Start; press it again to get your windows back. Shortcuts like `Win + E` still work, and Start still opens with a click or `Ctrl + Esc` |
 
 If a value is wrong (e.g. a missing comma), the last working settings stay in use and the reason is written to `log.txt` in the same folder.
@@ -143,6 +144,7 @@ Some games' anti-cheat systems dislike programs that watch the keyboard. With `p
 | A keyword doesn't open anything | Check `open` in `keywords.json` (`\\` instead of `\`, correct app ID from `Get-StartApps`) and look at `log.txt`. |
 | Wrong layout (Enter key shape) | Set `"layout": "iso"` or `"ansi"` in `settings.json`. |
 | A different font is used | The font isn't installed. `OCR A Extended` comes with Microsoft Office; use e.g. `Bahnschrift` or `Consolas` otherwise. |
+| Wrong size or position on a second monitor | Update to the latest version. Leave `allScreens` at `false` to keep the wallpaper on the main screen only. |
 | Old wallpaper missing after a crash | Right-click the desktop → Personalize → pick your wallpaper again. |
 
 ## Build it yourself
@@ -181,6 +183,16 @@ The Mac version lives in [`mac/`](mac). It is a native Swift app for macOS 13 (V
 2. Move **Keyboard Wallpaper.app** into your **Applications** folder.
 3. Open it. macOS will say it can't check the app for malware, because the app isn't signed with a paid Apple developer account. Click **Done** (not "Move to Trash"). Then go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway** next to "Keyboard Wallpaper", and confirm.
 4. macOS asks whether the app may **receive keystrokes**. Click **Open System Settings** and turn on **Keyboard Wallpaper** under **Input Monitoring**. The app needs this to light up the keys. If the keys stay dark after allowing it, quit the app from the menu bar and open it again.
+5. macOS then asks for **Accessibility** (on macOS 27 called **Device control and data access**). Turn on **Keyboard Wallpaper** there too. Without it, text and keywords still work, but Finder also gets the letters you type on the desktop and jumps to files whose names start with them. The menu bar menu shows **Allow Accessibility…** as long as it's missing; the app picks it up by itself, no restart needed.
+
+**After an update** macOS may ignore the old permissions, even though they still look switched on (the app has no paid Apple signature, so every build counts as a new app). If the keys stay dark or Finder selects files again: in System Settings remove **Keyboard Wallpaper** from **Input Monitoring** and **Accessibility** with **–**, then open the app and allow both again. Or in Terminal:
+
+```bash
+tccutil reset ListenEvent io.github.simonholzer.KeyboardWallpaper
+tccutil reset Accessibility io.github.simonholzer.KeyboardWallpaper
+```
+
+Always start the app from **Applications**, not from Downloads: macOS runs apps from Downloads from a random hidden location, and permissions may not stick.
 
 A keyboard icon appears in the menu bar at the top of the screen.
 
@@ -197,7 +209,7 @@ A keyboard icon appears in the menu bar at the top of the screen.
 
 ### Settings and keywords
 
-The files are in `~/Library/Application Support/Keyboard Wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen`: on a Mac, full-screen apps have their own Space, so the wallpaper isn't drawn there anyway.
+The files are in `~/Library/Application Support/Keyboard Wallpaper/`. They use the same settings as the [Windows table above](#settings), except `pauseInFullscreen` (on a Mac, full-screen apps have their own Space, so the wallpaper isn't drawn there anyway) and `allScreens` (on a Mac every screen gets the background, the keyboard is on the screen with the menu bar).
 
 Macs don't come with the font *OCR A Extended*, so the app uses **Menlo** instead. Install OCR A, or set `"font"` to any font you have, e.g. `"Andale Mono"`, `"Courier New"` or `"SF Mono"` (if installed).
 
@@ -216,21 +228,20 @@ Keywords on the Mac look like this:
 
 **When can you type on the desktop?** macOS has no single desktop window, so the app counts you as being on the desktop when
 
-- you **click an empty spot of the desktop** (until you switch to another app, click a Finder window or use a ⌘ shortcut), or
-- Finder is in front and none of its windows is open, or
-- no app window is on screen at all (all closed or minimized).
+- no app window is on screen at all: all closed or minimized, **Show Desktop** (F11, the spread gesture, a hot corner) or an empty Space, or
+- Finder is in front and its focus is on the desktop, however you got there (a click, a Space swipe, ⌘-Tab). This needs Accessibility; without it, the app goes by your last click on an empty desktop spot.
 
-It never counts while Spotlight is open.
+It never counts while Spotlight is open. Letters typed on the desktop are kept from Finder (with Accessibility), so it doesn't select files; ⌘ and ⌃ shortcuts, arrows and F-keys still reach Finder.
 
 ### Remove it
 
 1. Menu bar icon → untick **Start at Login**, then **Quit Keyboard Wallpaper**.
 2. Delete **Keyboard Wallpaper.app** from Applications and the folder `~/Library/Application Support/Keyboard Wallpaper`.
-3. Optional: remove it from System Settings → Privacy & Security → Input Monitoring.
+3. Optional: remove it from System Settings → Privacy & Security → Input Monitoring and Accessibility.
 
 ### Privacy on the Mac
 
-The same rules as on Windows apply: no network connections, nothing typed is saved, text and keywords only while the desktop is focused. macOS hides keys typed in password fields (secure input) from all apps, including this one.
+The same rules as on Windows apply: no network connections, nothing typed is saved, text and keywords only while the desktop is focused. Accessibility is used for two things only: asking Finder whether the desktop has the focus, and holding back letters you type on the desktop so Finder doesn't act on them. macOS hides keys typed in password fields (secure input) from all apps, including this one.
 
 ### Build it yourself
 

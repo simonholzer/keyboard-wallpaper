@@ -48,6 +48,7 @@ struct RawSettings {
     layout: String,
     pause_in_fullscreen: bool,
     win_key_shows_desktop: bool,
+    all_screens: bool,
 }
 
 impl Default for RawSettings {
@@ -68,6 +69,7 @@ impl Default for RawSettings {
             layout: "auto".into(),
             pause_in_fullscreen: true,
             win_key_shows_desktop: false,
+            all_screens: false,
         }
     }
 }
@@ -90,6 +92,8 @@ pub struct Settings {
     pub layout: String,
     pub pause_in_fullscreen: bool,
     pub win_key_shows_desktop: bool,
+    /// cover every monitor (the keyboard stays on the main one)
+    pub all_screens: bool,
 }
 
 impl Default for Settings {
@@ -115,11 +119,12 @@ fn convert(r: RawSettings) -> Settings {
         layout: r.layout.to_lowercase(),
         pause_in_fullscreen: r.pause_in_fullscreen,
         win_key_shows_desktop: r.win_key_shows_desktop,
+        all_screens: r.all_screens,
     }
 }
 
 const DEFAULT_SETTINGS: &str = r##"{
-  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US). winKeyShowsDesktop: true = pressing the Windows key on its own shows the desktop (press again to get your windows back) instead of opening Start; Start still opens with Ctrl+Esc or a click.",
+  "_help": "Changes apply as soon as you save. Colours are #RRGGBB. layout: auto, iso (European) or ansi (US). winKeyShowsDesktop: true = pressing the Windows key on its own shows the desktop (press again to get your windows back) instead of opening Start; Start still opens with Ctrl+Esc or a click. allScreens: false = only the main screen gets this wallpaper, other screens keep their picture; true = all screens get the background, the keyboard stays on the main screen.",
   "keyColor": "#EDEDF2",
   "keywordColor": "#66D999",
   "outlineColor": "#FFFFFF",
@@ -134,7 +139,8 @@ const DEFAULT_SETTINGS: &str = r##"{
   "verticalPosition": 50,
   "layout": "auto",
   "pauseInFullscreen": true,
-  "winKeyShowsDesktop": false
+  "winKeyShowsDesktop": false,
+  "allScreens": false
 }
 "##;
 

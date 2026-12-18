@@ -70,6 +70,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var animation: Timer?
     private var paused = false
     fileprivate var tap: CFMachPort?
+    private var tapSource: CFRunLoopSource?
+    /// the tap can swallow keys (Accessibility allowed), else it only listens
+    private var tapCanBlock = false
+    private var askedAccessibility = false
+    /// keys whose keyDown was swallowed: their keyUp is swallowed too
+    private var swallowed = Set<UInt16>()
+    private var sawFirstKey = false
+    private var hadAppWindows = false
     private var needsPermission = false
     private var askedPermission = false
     private var housekeepingTicks = 0
@@ -147,12 +155,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             mask |= CGEventMask(1) << CGEventMask(t.rawValue)
         }
         let callback: CGEventTapCallBack = { _, type, event, refcon in
-            if let refcon {
-                Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue().handle(type, event)
+            if let refcon,
+               Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue().handle(type, event) {
+                return nil   // typed on the desktop: Finder must not see it (type-to-select)
             }
             return Unmanaged.passUnretained(event)
         }
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
+        // with Accessibility the tap may swallow keys typed on the desktop;
+        // without it, it only listens (text and keywords still work)
+        let canBlock = AXIsProcessTrusted()
+        if !canBlock && !askedAccessibility {
+            askedAccessibility = true
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)   // system prompt, once
+        }
+        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+                                        options: canBlock ? .defaultTap : .listenOnly,
                                         eventsOfInterest: mask, callback: callback,
                                         userInfo: Unmanaged.passUnretained(self).toOpaque()) else {
             if !needsPermission { Log.write("waiting for the Input Monitoring permission") }
@@ -167,11 +185,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: t, enable: true)
         tap = t
+        tapSource = source
+        tapCanBlock = canBlock
+        swallowed.removeAll()
+        Log.write(canBlock ? "keyboard tap: keys typed on the desktop are kept from Finder"
+                           : "keyboard tap: listening only (allow Accessibility so Finder stops selecting files while you type)")
         if needsPermission { Log.write("Input Monitoring allowed") }
         needsPermission = false
     }
 
-    fileprivate func handle(_ type: CGEventType, _ e: CGEvent) {
+    /// Recreates the tap, e.g. as a blocking one once Accessibility is allowed.
+    private func restartTap() {
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap) }
+        if let tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), tapSource, .commonModes) }
+        tap = nil
+        tapSource = nil
+        startTap()
+    }
+
+    /// true: swallow the event (a key typed on the desktop).
+    fileprivate func handle(_ type: CGEventType, _ e: CGEvent) -> Bool {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -179,7 +212,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let d = DesktopFocus.isDesktop(at: e.location) { desktop.clicked = d }
         case .keyDown, .keyUp:
             let code = UInt16(truncatingIfNeeded: e.getIntegerValueField(.keyboardEventKeycode))
-            key(code, down: type == .keyDown, flags: e.flags)
+            if !sawFirstKey { sawFirstKey = true; Log.write("first key received") }
+            let typedOnDesktop = key(code, down: type == .keyDown, flags: e.flags)
+            guard tapCanBlock else { return false }
+            if type == .keyDown {
+                if typedOnDesktop { swallowed.insert(code) }
+                return typedOnDesktop
+            }
+            return swallowed.remove(code) != nil
         case .flagsChanged:
             let code = UInt16(truncatingIfNeeded: e.getIntegerValueField(.keyboardEventKeycode))
             if code == 0x39 {   // caps lock only reports its toggles: flash it
@@ -193,26 +233,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         default:
             break
         }
+        return false
     }
 
-    private func key(_ code: UInt16, down: Bool, flags: CGEventFlags) {
+    /// Keys that keep working normally even on the desktop: arrows, Home/End,
+    /// Page Up/Down, forward delete, Help, F1-F20.
+    private static let passThrough: Set<UInt16> = [
+        0x7B, 0x7C, 0x7D, 0x7E, 0x73, 0x77, 0x74, 0x79, 0x75, 0x72,
+        0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F,
+        0x69, 0x6B, 0x71, 0x6A, 0x40, 0x4F, 0x50, 0x5A,
+    ]
+
+    /// Lights the key and handles typing; true if the key was typed on the
+    /// desktop (then Finder must not get it).
+    @discardableResult
+    private func key(_ code: UInt16, down: Bool, flags: CGEventFlags) -> Bool {
         let t = now()
         let i = index[code]
         defer { requestFrame() }
         if !down {
             held.remove(code)
             if let i { vis[i].held = false; vis[i].lastUp = t }
-            return
+            return false
         }
         held.insert(code)
         if let i { vis[i].held = true }
-        if modifierCodes.contains(code) { return }
+        if modifierCodes.contains(code) { return false }
         // ⌘N, ⌘F, ... move the focus from the desktop into a Finder window
         if flags.contains(.maskCommand) { desktop.clicked = false }
 
         // text and keywords only while the desktop itself has the focus
-        guard desktop.active else { matcher.reset(); return }
-        guard let typed = translator.translate(code, flags) else { return }
+        guard desktop.active else { matcher.reset(); return false }
+        let onDesktop = !flags.contains(.maskCommand) && !flags.contains(.maskControl)
+            && !AppDelegate.passThrough.contains(code)
+        guard let typed = translator.translate(code, flags) else { return onDesktop }   // e.g. a dead key waiting
         switch typed {
         case .text(let s): line.push(s, stay: settings.textStay, now: t)
         case .backspace: line.backspace()
@@ -221,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let (kw, codes) = matcher.feed(typed, code: code, keywords: keywords, now: t) {
             for c in codes { if let k = index[c] { vis[k].kwAt = t } }
             line.markKeyword(kw.word.count)
+            desktop.clicked = false   // the opened app takes the focus
             DispatchQueue.main.async {
                 do {
                     try launch(kw.open)
@@ -230,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+        return onDesktop
     }
 
     // MARK: settings, watchdog
@@ -272,6 +328,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         housekeepingTicks += 1
         if tap == nil && housekeepingTicks % 2 == 0 { startTap() }
+        // Accessibility allowed after the start: make the tap a blocking one
+        if tap != nil && !tapCanBlock && housekeepingTicks % 2 == 0 && AXIsProcessTrusted() {
+            Log.write("Accessibility allowed")
+            restartTap()
+        }
+        // windows are back (Show Desktop ended, other Space): an old desktop click no longer counts
+        let appWindows = DesktopFocus.shownWindows().contains { $0.layer == 0 }
+        if appWindows && !hadAppWindows { desktop.clicked = false }
+        hadAppWindows = appWindows
     }
 
     // MARK: menu bar
@@ -300,6 +365,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if needsPermission {
             add("⚠︎ Allow Input Monitoring… (then quit and reopen if keys stay dark)", #selector(openPermission))
             menu.addItem(.separator())
+        } else if tap != nil && !tapCanBlock {
+            add("⚠︎ Allow Accessibility… (so Finder doesn't select files while you type)", #selector(openAccessibility))
+            menu.addItem(.separator())
         }
         add("Pause", #selector(togglePause), on: paused)
         menu.addItem(.separator())
@@ -327,6 +395,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         p.arguments = ["-t", url.path]   // the default text editor
         try? p.run()
+    }
+
+    @objc private func openAccessibility() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openPermission() {

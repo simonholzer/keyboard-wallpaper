@@ -18,13 +18,16 @@ pub enum Mode { Progman24H2, LegacyWorkerW }
 
 pub struct Placement {
     pub mode: Mode,
-    /// whole desktop area, in the parent's client coordinates
-    pub rect: RECT,
-    /// primary monitor, in the parent's client coordinates
+    /// size of our window as Windows really made it (the drawing surface)
+    pub width: u32,
+    pub height: u32,
+    /// the main monitor, in our window's own coordinates (where the keyboard goes)
     pub primary: RECT,
 }
 
-pub fn attach(hwnd: HWND) -> Option<Placement> {
+/// Puts `hwnd` behind the desktop icons, covering the main monitor only, or
+/// every monitor when `all_screens` is set.
+pub fn attach(hwnd: HWND, all_screens: bool) -> Option<Placement> {
     unsafe {
         let progman = FindWindowW(w!("Progman"), None).ok()?;
         let mut res = 0usize;
@@ -49,13 +52,19 @@ pub fn attach(hwnd: HWND) -> Option<Placement> {
         SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED.0) as i32);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
 
-        let rect = client_rect_of_screen(parent);
-        let primary = primary_in(parent);
+        let screen = if all_screens { all_monitors() } else { primary_monitor() };
+        let rect = to_client(None, Some(parent), screen);
         let _ = progman;
         let after = Some(HWND_TOP); // top of the WorkerW's own children
         let _ = SetWindowPos(hwnd, after, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                              SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-        Some(Placement { mode, rect, primary })
+        // measure what we really got instead of trusting the numbers above:
+        // with several monitors (different sizes, scaling or positions) the
+        // drawing surface and the keyboard position must match the real window
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client).ok()?;
+        let primary = to_client(None, Some(hwnd), primary_monitor());
+        Some(Placement { mode, width: client.right.max(1) as u32, height: client.bottom.max(1) as u32, primary })
     }
 }
 
@@ -76,27 +85,41 @@ unsafe fn legacy_worker() -> Option<HWND> {
     (!worker.0.is_null()).then_some(worker)
 }
 
-/// The virtual screen (all monitors) mapped into `parent`'s client area.
-unsafe fn client_rect_of_screen(parent: HWND) -> RECT {
+/// A rectangle from one window's coordinates to another's (None = screen).
+unsafe fn to_client(from: Option<HWND>, to: Option<HWND>, r: RECT) -> RECT {
     unsafe {
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        let mut pts = [POINT { x, y }, POINT { x: x + w, y: y + h }];
-        MapWindowPoints(None, Some(parent), &mut pts);
+        let mut pts = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
+        MapWindowPoints(from, to, &mut pts);
         RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
     }
 }
 
-unsafe fn primary_in(parent: HWND) -> RECT {
+/// The main monitor in screen pixels.
+fn primary_monitor() -> RECT {
     unsafe {
-        let w = GetSystemMetrics(SM_CXSCREEN);
-        let h = GetSystemMetrics(SM_CYSCREEN);
-        let mut pts = [POINT { x: 0, y: 0 }, POINT { x: w, y: h }];
-        MapWindowPoints(None, Some(parent), &mut pts);
-        RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y }
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(mon, &mut mi).as_bool() { return mi.rcMonitor; }
+        RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }
     }
+}
+
+/// The smallest rectangle around all monitors, in screen pixels.
+fn all_monitors() -> RECT {
+    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe {
+            let u = &mut *(out.0 as *mut RECT);
+            let r = &*r;
+            if u.right <= u.left { *u = *r; } else {
+                u.left = u.left.min(r.left); u.top = u.top.min(r.top);
+                u.right = u.right.max(r.right); u.bottom = u.bottom.max(r.bottom);
+            }
+        }
+        BOOL(1)
+    }
+    let mut u = RECT::default();
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut u as *mut RECT as isize)); }
+    if u.right <= u.left { primary_monitor() } else { u }
 }
 
 /// True when an app covers the whole primary monitor (games, videos, ...).

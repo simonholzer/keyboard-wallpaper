@@ -209,10 +209,11 @@ fn create_wall() {
             config::log("could not create the wallpaper window");
             return;
         };
-        let placement = desktop::attach(wall);
+        let all = with_app(|a| a.settings.all_screens).unwrap_or(false);
+        let placement = desktop::attach(wall, all);
         match &placement {
-            Some(p) => config::log(&format!("attached to the desktop ({:?}), area {}x{}", p.mode,
-                                            p.rect.right - p.rect.left, p.rect.bottom - p.rect.top)),
+            Some(p) => config::log(&format!("attached to the desktop ({:?}), {}, area {}x{}", p.mode,
+                                            if all { "all screens" } else { "main screen" }, p.width, p.height)),
             None => config::log("could not find the desktop window - will retry"),
         }
         let ok = placement.is_some();
@@ -252,7 +253,7 @@ fn frame_tick() {
         }
         a.dirty = false;
         let Some(p) = &a.placement else { return };
-        let (w, h) = ((p.rect.right - p.rect.left) as u32, (p.rect.bottom - p.rect.top) as u32);
+        let (w, h) = (p.width, p.height);
         if a.gpu.is_none() {
             match gpu::Gpu::new(&a.renderer.d2d, a.wall, w, h) {
                 Ok(g) => a.gpu = Some(g),
@@ -260,7 +261,7 @@ fn frame_tick() {
             }
         }
         let area = Area {
-            x: (p.primary.left - p.rect.left) as f32, y: (p.primary.top - p.rect.top) as f32,
+            x: p.primary.left as f32, y: p.primary.top as f32,
             w: (p.primary.right - p.primary.left) as f32, h: (p.primary.bottom - p.primary.top) as f32,
         };
         let g = a.gpu.take().unwrap();
@@ -368,7 +369,15 @@ unsafe extern "system" fn foreground_changed(_: HWINEVENTHOOK, _: u32, _: HWND, 
 fn reload_config(a: &mut App) {
     if let Some(text) = a.settings_file.changed() {
         match config::parse_settings(&text) {
-            Ok(s) => { a.settings = s; config::log("settings loaded"); }
+            Ok(s) => {
+                let screens_changed = s.all_screens != a.settings.all_screens;
+                a.settings = s;
+                config::log("settings loaded");
+                // the window has to be placed again; done once this call returns
+                if screens_changed && !a.wall.0.is_null() {
+                    unsafe { let _ = PostMessageW(Some(a.host), WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0)); }
+                }
+            }
             Err(e) => config::log(&format!("settings.json has an error, keeping the old settings: {e}")),
         }
         let kind = match a.settings.layout.as_str() {
